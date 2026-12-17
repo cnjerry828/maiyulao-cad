@@ -1016,7 +1016,9 @@ pub fn decode_document_custom_entities(
                     layer,
                     raw_graphics_primitives: common_proxy_prims,
                     xdata,
-                    raw_bytes: Vec::new(),
+                    // Preserve the original opaque DWG merged-stream bitstream for class-specific
+                    // adapters. This is not aligned numeric data and must never be float-scanned.
+                    raw_bytes: u.raw_dwg_data.clone().unwrap_or_default(),
                 });
                 sources.push("unknown_entity");
                 map3d_sidecars.push(attached_od);
@@ -1216,6 +1218,26 @@ mod tests {
         out.extend_from_slice(&rec_count.to_le_bytes());
         out.extend_from_slice(&body);
         out
+    }
+
+    #[test]
+    fn test_unknown_tarch_dwgrecord_is_preserved_in_enabler_view() {
+        use acadrust::entities::UnknownEntity;
+
+        let mut doc = CadDocument::new();
+        let mut unknown = UnknownEntity::new("TCH_TEXT");
+        unknown.raw_dwg_data = Some(vec![0xA5, 0x5A, 0x13, 0x37]);
+        unknown.dwg_type_code = 501;
+        unknown.dwg_handle_bits = 17;
+        doc.add_entity(EntityType::Unknown(unknown)).unwrap();
+
+        let rep = decode_document_custom_entities(&doc, &HashMap::new(), 100, 16);
+        assert_eq!(rep.matched_total, 1);
+        assert_eq!(rep.samples[0].enabler_id, "enabler-tarch");
+        assert_eq!(rep.samples[0].semantic_props["raw_bytes_len"], 4);
+        assert_eq!(rep.samples[0].geometry_status, "metadata_only");
+        assert_eq!(rep.samples[0].semantics_status, "none");
+        assert!(!rep.samples[0].measurable);
     }
 
     #[test]
