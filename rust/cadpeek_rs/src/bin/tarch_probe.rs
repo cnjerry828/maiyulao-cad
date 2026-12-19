@@ -26,6 +26,9 @@ fn main() {
     let mut class_payloads = BTreeMap::<String, usize>::new();
     let mut class_payload_bytes = BTreeMap::<String, usize>::new();
     let mut class_decoded_entities = BTreeMap::<String, usize>::new();
+    let mut class_semantic_records = BTreeMap::<String, usize>::new();
+    let mut class_geometric_records = BTreeMap::<String, usize>::new();
+    let mut class_decoded_handles = BTreeMap::<String, std::collections::BTreeSet<String>>::new();
     let mut sources = BTreeMap::<String, usize>::new();
     let mut geometric_records = 0usize;
     let mut semantic_records = 0usize;
@@ -89,9 +92,17 @@ fn main() {
     let mut samples = Vec::new();
     for entity in &report.entities {
         *sources.entry(entity.decoded_from.to_string()).or_default() += 1;
-        *class_decoded_entities.entry(entity.dxf_class.clone()).or_default() += 1;
-        if entity.start.is_some() && entity.end.is_some() { geometric_records += 1; }
-        if entity.text.is_some() || entity.label.is_some() { semantic_records += 1; }
+        let class = entity.dxf_class.clone();
+        *class_decoded_entities.entry(class.clone()).or_default() += 1;
+        class_decoded_handles.entry(class.clone()).or_default().insert(entity.handle.clone());
+        if entity.start.is_some() && entity.end.is_some() {
+            geometric_records += 1;
+            *class_geometric_records.entry(class.clone()).or_default() += 1;
+        }
+        if entity.text.is_some() || entity.label.is_some() {
+            semantic_records += 1;
+            *class_semantic_records.entry(class.clone()).or_default() += 1;
+        }
         if samples.len() < 16 {
             samples.push(serde_json::json!({
                 "handle": entity.handle,
@@ -115,6 +126,9 @@ fn main() {
         "class_payload_entities": class_payloads,
         "class_payload_bytes": class_payload_bytes,
         "class_decoded_records": class_decoded_entities,
+        "class_semantic_records": class_semantic_records,
+        "class_geometric_records": class_geometric_records,
+        "class_decoded_source_handles": class_decoded_handles.into_iter().map(|(class, handles)| (class, handles.into_iter().collect::<Vec<_>>())).collect::<BTreeMap<_, _>>(),
         "raw_payload_entities": {"unknown_native": native_payload_entities, "proxy_extended": extended_payload_entities},
         "raw_payload_bytes": {"unknown_native": native_payload_bytes, "proxy_extended": extended_payload_bytes},
         "source_counts": sources,
