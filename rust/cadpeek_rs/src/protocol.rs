@@ -42,6 +42,7 @@ pub struct TarchDecodedEntity {
     pub thickness: Option<f64>,
     pub rotation_deg: Option<f64>,
     pub label: Option<String>,
+    pub text: Option<String>,
 }
 
 impl TarchDecodedEntity {
@@ -168,6 +169,7 @@ pub fn decode_from_dxf_codes(
         thickness,
         rotation_deg,
         label,
+        text: None,
     })
 }
 

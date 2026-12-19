@@ -14,6 +14,10 @@ pub mod aec_rooms;
 pub mod arrow_attr;
 pub mod mcad;
 pub mod tarch;
+#[path = "tarch_payload.rs"]
+pub(super) mod tarch_payload;
+#[path = "tarch_geometry.rs"]
+pub(super) mod tarch_geometry;
 pub mod titleblock;
 
 /// Build the deterministic default [`cad_plugin_api::AnalyzerRegistry`] with all 3 built-in

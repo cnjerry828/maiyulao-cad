@@ -96,7 +96,22 @@ fn mm_to_doc_scale(doc: &CadDocument) -> f64 {
         .unwrap_or(1.0)
 }
 
-/// Scan a binary proxy payload for plausible finite IEEE-754 f64 coordinate pairs `(x, y)`
+pub fn debug_tarch_stream_strings(payload: &[u8]) -> Option<Vec<String>> {
+    crate::domains::tarch_payload::tarch_stream_strings(payload)
+}
+
+fn is_tarch_path_class(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_uppercase().as_str(),
+        "TCH_INDEXPOINTER"
+            | "TCH_SYMB_SECTION"
+            | "TCH_MULTILEADER"
+            | "TCH_COMPOSING"
+            | "TCH_AXIS_LABEL"
+            | "TCH_MULTISTAIR"
+    )
+}
+
 /// and readable UTF-8/ASCII engineering tags (e.g. `M1021`, `C1518`, `±0.000`, `1/A`).
 #[cfg(test)]
 fn scan_binary_payload_heuristics(
@@ -250,11 +265,89 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                // NOTE: Binary DWG custom object streams (`u.raw_dwg_data`) are non-byte-aligned
-                // DWG bit-streams, so we deliberately do NOT run 8-byte aligned float blind scanning
-                // here (which produces false 0.5mm ghost walls). Only deterministic DXF group codes
-                // are decoded; `proxy_graphics_missing` accurately flags ODA/T3 fallback need.
-                let _ = &u.raw_dwg_data;
+                if let Some(raw) = u.raw_dwg_data.as_deref() {
+                    if u.dxf_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+                        if let Some(decoded) = crate::domains::tarch_payload::decode_elevation(raw) {
+                            let label = format!("标高 {}", decoded.level);
+                            entities.push(TarchDecodedEntity {
+                                handle: handle.clone(), dxf_class: u.dxf_name.clone(), kind, layer: layer.clone(), has_proxy_graphics: false,
+                                decoded_from: "dwg_native_tarch_elevation", experimental_heuristic: false,
+                                start: None, end: None, center: Some(decoded.position), width: None, height: Some(decoded.marker_height), thickness: None, rotation_deg: None,
+                                label: Some(label.clone()), text: Some(label.clone()),
+                            });
+                            let [x, y] = decoded.position;
+                            let h = decoded.marker_height;
+                            for (start, end) in [([x,y],[x-h,y+h]),([x,y],[x+h,y+h]),([x-h,y+h],[x+h,y+h])] {
+                                entities.push(TarchDecodedEntity {
+                                    handle: handle.clone(), dxf_class: u.dxf_name.clone(), kind, layer: layer.clone(), has_proxy_graphics: false,
+                                    decoded_from: "dwg_native_tarch_elevation_geometry", experimental_heuristic: false,
+                                    start: Some(start), end: Some(end), center: None, width: None, height: None, thickness: None, rotation_deg: None,
+                                    label: Some(label.clone()), text: None,
+                                });
+                            }
+                        }
+                    }
+                    if let Some(decoded) = crate::domains::tarch_payload::decode_text(&u.dxf_name, raw) {
+                        entities.push(TarchDecodedEntity {
+                            handle: handle.clone(), dxf_class: u.dxf_name.clone(), kind, layer: layer.clone(), has_proxy_graphics: false,
+                            decoded_from: "dwg_native_tarch_text", experimental_heuristic: decoded.experimental_position,
+                            start: None, end: None, center: decoded.position, width: None, height: decoded.height, thickness: None,
+                            rotation_deg: None, label: Some(decoded.text.clone()), text: Some(decoded.text),
+                        });
+                    }
+                    if is_tarch_path_class(&u.dxf_name) {
+                        if let Some(decoded) = crate::domains::tarch_geometry::decode_tch_path(raw) {
+                            for pair in decoded.points.windows(2) {
+                                entities.push(TarchDecodedEntity {
+                                    handle: handle.clone(),
+                                    dxf_class: u.dxf_name.clone(),
+                                    kind,
+                                    layer: layer.clone(),
+                                    has_proxy_graphics: false,
+                                    decoded_from: "dwg_native_tarch_path",
+                                    experimental_heuristic: false,
+                                    start: Some(pair[0]),
+                                    end: Some(pair[1]),
+                                    center: None,
+                                    width: None,
+                                    height: None,
+                                    thickness: None,
+                                    rotation_deg: None,
+                                    label: None,
+                                    text: None,
+                                });
+                            }
+                        }
+                    }
+                    if u.dxf_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
+                        if let Some(decoded) = crate::domains::tarch_geometry::decode_tch_dimension2(raw) {
+                            for segment in decoded.segments.iter().copied() {
+                                let end = [
+                                    decoded.anchor[0] + segment * decoded.direction.cos(),
+                                    decoded.anchor[1] + segment * decoded.direction.sin(),
+                                ];
+                                entities.push(TarchDecodedEntity {
+                                    handle: handle.clone(),
+                                    dxf_class: u.dxf_name.clone(),
+                                    kind,
+                                    layer: layer.clone(),
+                                    has_proxy_graphics: false,
+                                    decoded_from: "dwg_native_tarch_dimension2",
+                                    experimental_heuristic: false,
+                                    start: Some([decoded.anchor[0], decoded.anchor[1]]),
+                                    end: Some(end),
+                                    center: None,
+                                    width: Some(segment),
+                                    height: decoded.dimension_arc_radius,
+                                    thickness: None,
+                                    rotation_deg: Some(decoded.direction.to_degrees()),
+                                    label: None,
+                                    text: None,
+                                });
+                            }
+                        }
+                    }
+                }
             }
             EntityType::Extended(ext) => {
                 let ExtendedEntityData::Proxy(p) = &ext.data else {
@@ -277,6 +370,27 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                     TarchEntityKind::Elevation => elevations += 1,
                     TarchEntityKind::Other => others += 1,
                 }
+                if class_name.eq_ignore_ascii_case("TCH_ELEVATION") {
+                    if let Some(decoded) = crate::domains::tarch_payload::decode_elevation(&p.payload.data()) {
+                        let label = format!("标高 {}", decoded.level);
+                        entities.push(TarchDecodedEntity {
+                            handle: handle.clone(), dxf_class: class_name.to_string(), kind, layer: layer.clone(), has_proxy_graphics: has_gfx,
+                            decoded_from: "dwg_proxy_tarch_elevation", experimental_heuristic: false,
+                            start: None, end: None, center: Some(decoded.position), width: None, height: Some(decoded.marker_height), thickness: None, rotation_deg: None,
+                            label: Some(label.clone()), text: Some(label.clone()),
+                        });
+                        let [x, y] = decoded.position;
+                        let h = decoded.marker_height;
+                        for (start, end) in [([x,y],[x-h,y+h]),([x,y],[x+h,y+h]),([x-h,y+h],[x+h,y+h])] {
+                            entities.push(TarchDecodedEntity {
+                                handle: handle.clone(), dxf_class: class_name.to_string(), kind, layer: layer.clone(), has_proxy_graphics: has_gfx,
+                                decoded_from: "dwg_proxy_tarch_elevation_geometry", experimental_heuristic: false,
+                                start: Some(start), end: Some(end), center: None, width: None, height: None, thickness: None, rotation_deg: None,
+                                label: Some(label.clone()), text: None,
+                            });
+                        }
+                    }
+                }
                 if !p.dxf_data.is_empty() {
                     if let Some(dec) = decode_from_dxf_codes(
                         handle.clone(),
@@ -291,12 +405,61 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         continue;
                     }
                 }
-                // Extract deterministic readable text payloads embedded in binary DWG proxy streams
-                // (without blind unaligned float scanning) so TianZheng axis bubbles, door/window
-                // tags, and elevation labels are preserved for downstream AEC semantics.
                 let mut text_bytes: Vec<u8> = Vec::new();
                 for rec in &p.text_payload.records {
                     text_bytes.extend_from_slice(&rec.data);
+                }
+                if is_tarch_path_class(class_name) {
+                    if let Some(decoded) = crate::domains::tarch_geometry::decode_tch_path(&p.payload.data()) {
+                        for pair in decoded.points.windows(2) {
+                            entities.push(TarchDecodedEntity {
+                                handle: handle.clone(),
+                                dxf_class: class_name.to_string(),
+                                kind,
+                                layer: layer.clone(),
+                                has_proxy_graphics: has_gfx,
+                                decoded_from: "dwg_proxy_tarch_path",
+                                experimental_heuristic: false,
+                                start: Some(pair[0]),
+                                end: Some(pair[1]),
+                                center: None,
+                                width: None,
+                                height: None,
+                                thickness: None,
+                                rotation_deg: None,
+                                label: None,
+                                text: None,
+                            });
+                        }
+                    }
+                }
+                if class_name.eq_ignore_ascii_case("TCH_DIMENSION2") {
+                    if let Some(decoded) = crate::domains::tarch_geometry::decode_tch_dimension2(&p.payload.data()) {
+                        for segment in decoded.segments.iter().copied() {
+                            let end = [
+                                decoded.anchor[0] + segment * decoded.direction.cos(),
+                                decoded.anchor[1] + segment * decoded.direction.sin(),
+                            ];
+                            entities.push(TarchDecodedEntity {
+                                handle: handle.clone(),
+                                dxf_class: class_name.to_string(),
+                                kind,
+                                layer: layer.clone(),
+                                has_proxy_graphics: has_gfx,
+                                decoded_from: "dwg_proxy_tarch_dimension2",
+                                experimental_heuristic: false,
+                                start: Some([decoded.anchor[0], decoded.anchor[1]]),
+                                end: Some(end),
+                                center: None,
+                                width: Some(segment),
+                                height: decoded.dimension_arc_radius,
+                                thickness: None,
+                                rotation_deg: Some(decoded.direction.to_degrees()),
+                                label: None,
+                                text: None,
+                            });
+                        }
+                    }
                 }
                 let clean_label: Option<String> = if text_bytes.is_empty() {
                     None
@@ -333,6 +496,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         thickness: None,
                         rotation_deg: None,
                         label: clean_label,
+                        text: None,
                     });
                 }
                 let _ = &p.payload;
@@ -390,7 +554,13 @@ pub(crate) fn outline(e: &TarchDecodedEntity) -> Option<crate::protocol::CustomO
             let h = e.height.filter(positive)?;
             (vec![[x,y],[x-h*0.6,y+h],[x+h*0.6,y+h]], true, 0.9)
         }
-        TarchEntityKind::Other => return None,
+        TarchEntityKind::Other => {
+            if e.dxf_class.eq_ignore_ascii_case("TCH_DIMENSION2") || is_tarch_path_class(&e.dxf_class) {
+                (vec![e.start?, e.end?], false, 1.0)
+            } else {
+                return None;
+            }
+        }
     };
     points.iter().flatten().all(|p| p.is_finite()).then_some(CustomOutline {points,closed,width_mul})
 }

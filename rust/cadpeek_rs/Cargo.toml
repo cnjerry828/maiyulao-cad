@@ -44,6 +44,12 @@ name = "maiyulao-cad"
 path = "src/bin/cadpeek_rs.rs"
 required-features = ["cli"]
 
+[[bin]]
+name = "tarch_probe"
+path = "src/bin/tarch_probe.rs"
+required-features = ["cli"]
+
+
 [[example]]
 name = "curve_compare"
 required-features = ["engine-eval"]
