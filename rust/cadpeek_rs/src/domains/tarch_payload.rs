@@ -89,6 +89,11 @@ impl<'a> BitReader<'a> {
     }
 }
 
+fn read_f64_at(payload: &[u8], bit_offset: usize) -> Option<f64> {
+    let mut reader = BitReader::new(payload, bit_offset)?;
+    reader.read_raw_f64()
+}
+
 pub(super) fn decode_elevation(payload: &[u8]) -> Option<DecodedElevation> {
     let stream = find_string_stream(payload)?;
     let strings = read_stream_strings(payload, stream.start_bit, stream.end_bit)?;
@@ -96,9 +101,9 @@ pub(super) fn decode_elevation(payload: &[u8]) -> Option<DecodedElevation> {
         let text = value.trim();
         (text.len() > 1 && !is_ciphertext(text) && text.parse::<f64>().is_ok()).then(|| text.to_string())
     })?;
-    let mut reader = BitReader::new(payload, 78)?;
-    let y = reader.read_raw_f64()?;
-    let x = reader.read_raw_f64()?;
+    // ACadSharp's TchElevation reads this class-specific raw (Y, X) pair at bit 78.
+    let y = read_f64_at(payload, 78)?;
+    let x = read_f64_at(payload, 142)?;
     if !x.is_finite() || !y.is_finite() || x.abs() > 1.0e9 || y.abs() > 1.0e9 { return None; }
     Some(DecodedElevation { level, position: [x, y], marker_height: 300.0 })
 }
@@ -260,7 +265,7 @@ pub(crate) fn tarch_stream_strings(payload: &[u8]) -> Option<Vec<String>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_text, DecodedText};
+    use super::{decode_elevation, decode_text, DecodedText};
 
     fn fixture(hex: &[u8]) -> Vec<u8> {
         let mut output = Vec::with_capacity(hex.len() / 2);
@@ -327,6 +332,16 @@ mod tests {
         let result = decode_text("TCH_DRAWINGNAME", &payload).expect("drawing name should decode");
         assert_eq!(result.text, "Drawing Title");
         assert_eq!(result.height, None);
+    }
+
+    #[test]
+    fn decodes_elevation_position_and_level_from_reference_fixture() {
+        let payload = fixture(include_bytes!("tarch_fixtures/ElevationMarkerFixture.hex"));
+        let result = decode_elevation(&payload).expect("elevation marker should decode");
+        assert_eq!(result.level, "22.66669");
+        assert!((result.position[0] - 41471.871569).abs() < 1e-6);
+        assert!((result.position[1] - 8369.730534).abs() < 1e-6);
+        assert_eq!(result.marker_height, 300.0);
     }
 
     #[test]
