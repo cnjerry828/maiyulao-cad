@@ -107,14 +107,6 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
         return Some(direct);
     }
     let entries = fs::read_dir(dir).ok()?;
-    // AutoCAD stores the XREF path as typed; designers often leave a stray space before the
-    // extension or at the end of the stem (`TK .dwg` on disk vs `TK.dwg` inside the drawing).
-    // Treat names that only differ by whitespace around the stem/extension as the same file.
-    let trimmed = filename.trim();
-    let (trim_stem, trim_ext) = match trimmed.rsplit_once('.') {
-        Some((s, e)) => (s.trim_end(), e.trim()),
-        None => (trimmed, ""),
-    };
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -122,15 +114,6 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
         }
         if let Some(name) = entry.file_name().to_str() {
             if name.eq_ignore_ascii_case(filename) {
-                return Some(path);
-            }
-            let (stem, ext) = match name.rsplit_once('.') {
-                Some((s, e)) => (s, e),
-                None => (name, ""),
-            };
-            if stem.trim_end().eq_ignore_ascii_case(trim_stem)
-                && ext.trim().eq_ignore_ascii_case(trim_ext)
-            {
                 return Some(path);
             }
         }
