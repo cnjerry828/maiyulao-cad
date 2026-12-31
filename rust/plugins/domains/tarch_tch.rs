@@ -766,6 +766,134 @@ pub fn read_tch_text(payload: &[u8], stream_offset: i64, payload_start: i64) -> 
     read_tch_text_with_end("TCH_TEXT", payload, (stream_offset, stream_end), payload_start)
 }
 
+/// T20 2007+ (AC1032) text classes store their insertion point as a fixed inline
+/// field pattern before the trailing string stream:
+/// `prev2 == 2`, then `BitDouble X`, `BitDouble Y`, selector `2`, selector `0`,
+/// raw `double paper_height` (all 66/64 bits apart). The tuple is emitted once per
+/// object; multiple candidates are treated as ambiguous and rejected rather than
+/// guessing. Returns `(insertion_point, model_height)`.
+fn scan_non_0c13_text_layout(
+    payload: &[u8],
+    payload_start: i64,
+    stream_start: i64,
+) -> Option<([f64; 2], f64)> {
+    let bits = payload.len() as i64 * 8;
+    let limit = stream_start.min(bits).checked_sub(200)?;
+    if payload_start < 2 || payload_start > limit {
+        return None;
+    }
+    let mut hit: Option<([f64; 2], f64)> = None;
+    let mut o = payload_start;
+    while o <= limit {
+        let pattern = TchBitReader::new(payload, o - 2).read_bits(2) == Some(2)
+            && TchBitReader::new(payload, o).read_bits(2) == Some(0)
+            && TchBitReader::new(payload, o + 66).read_bits(2) == Some(0)
+            && TchBitReader::new(payload, o + 132).read_bits(2) == Some(2)
+            && TchBitReader::new(payload, o + 134).read_bits(2) == Some(0);
+        if pattern {
+            let x = TchBitReader::new(payload, o + 2).read_raw_double();
+            let y = TchBitReader::new(payload, o + 68).read_raw_double();
+            let paper_h = TchBitReader::new(payload, o + 136).read_raw_double();
+            if let (Some(x), Some(y), Some(paper_h)) = (x, y, paper_h) {
+                let valid = x.is_finite()
+                    && y.is_finite()
+                    && paper_h.is_finite()
+                    && x.abs() <= 1.0e7
+                    && y.abs() <= 1.0e7
+                    && !(x.abs() < 1e-9 && y.abs() < 1e-9)
+                    && paper_h > 1.0e-3
+                    && paper_h < 1.0e4;
+                if valid {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some(([x, y], paper_h));
+                }
+            }
+        }
+        o += 1;
+    }
+    let (point, paper_h) = hit?;
+    let scale = TchBitReader::new(payload, payload_start + 8).read_bit_double()?;
+    if !(scale.is_finite() && scale > 0.0 && scale <= 1.0e6) {
+        return None;
+    }
+    let height = paper_h * scale;
+    (height.is_finite() && height > 0.0 && height <= 1.0e8).then_some((point, height))
+}
+
+/// T20 2007+ `TCH_DRAWINGNAME` stores a style block (`7.0, 5.0, 0.7, 0.6` as four
+/// raw `BitDouble`s, 66 bits apart) followed by the title insertion point as
+/// `BitDouble X`, `BitDouble Y`, `selector 2` (zero third field). The title paper
+/// height is the leading `7.0` scaled by the object scale.
+fn scan_non_0c13_drawingname_layout(
+    payload: &[u8],
+    payload_start: i64,
+    stream_start: i64,
+) -> Option<([f64; 2], f64)> {
+    let bits = payload.len() as i64 * 8;
+    let scan_end = stream_start.min(bits);
+    let style_values = [7.0_f64, 5.0, 0.7, 0.6];
+    let mut style_end = None;
+    let mut o = payload_start;
+    while o + 264 <= scan_end {
+        let mut matched = true;
+        for (index, expected) in style_values.iter().enumerate() {
+            let offset = o + 66 * index as i64;
+            match TchBitReader::new(payload, offset).read_bit_double_strict() {
+                Some((value, 0)) if (value - *expected).abs() <= 1e-9 => {}
+                _ => {
+                    matched = false;
+                    break;
+                }
+            }
+        }
+        if matched {
+            style_end = Some(o + 264);
+            break;
+        }
+        o += 1;
+    }
+    let start = style_end?;
+    let limit = scan_end.checked_sub(134)?;
+    if start > limit {
+        return None;
+    }
+    let mut hit: Option<[f64; 2]> = None;
+    let mut c = start;
+    while c <= limit {
+        let pattern = TchBitReader::new(payload, c).read_bits(2) == Some(0)
+            && TchBitReader::new(payload, c + 66).read_bits(2) == Some(0)
+            && TchBitReader::new(payload, c + 132).read_bits(2) == Some(2);
+        if pattern {
+            let x = TchBitReader::new(payload, c + 2).read_raw_double();
+            let y = TchBitReader::new(payload, c + 68).read_raw_double();
+            if let (Some(x), Some(y)) = (x, y) {
+                if x.is_finite()
+                    && y.is_finite()
+                    && x.abs() > 1.0
+                    && y.abs() > 1.0
+                    && x.abs() <= 1.0e7
+                    && y.abs() <= 1.0e7
+                {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some([x, y]);
+                }
+            }
+        }
+        c += 1;
+    }
+    let point = hit?;
+    let scale = TchBitReader::new(payload, payload_start + 8).read_bit_double()?;
+    if !(scale.is_finite() && scale > 0.0 && scale <= 1.0e6) {
+        return None;
+    }
+    let height = 7.0 * scale;
+    (height.is_finite() && height > 0.0 && height <= 1.0e8).then_some((point, height))
+}
+
 fn read_tch_text_with_end(
     dxf_name: &str,
     payload: &[u8],
@@ -778,9 +906,26 @@ fn read_tch_text_with_end(
     }
     let key_0c13 = resolve_0c13_key(payload, stream_offset, payload_start);
     let mut insertion_point = None;
+    let mut geom_height = None;
     if key_0c13.is_some() {
         insertion_point = read_text_pos_0c13(dxf_name, payload, stream_offset, payload_start);
-    } else if payload.len() as i64 * 8 >= payload_start + 152 + 64 {
+    } else if dxf_name.eq_ignore_ascii_case("TCH_DRAWINGNAME") {
+        if let Some((point, height)) =
+            scan_non_0c13_drawingname_layout(payload, payload_start, stream_offset)
+        {
+            insertion_point = Some(point);
+            geom_height = Some(height);
+        }
+    } else if let Some((point, height)) =
+        scan_non_0c13_text_layout(payload, payload_start, stream_offset)
+    {
+        insertion_point = Some(point);
+        geom_height = Some(height);
+    } else if payload_start == 0 && payload.len() as i64 * 8 >= 152 + 64 {
+        // Flat-buffer fixture layout from ACadSharp PR #1310 tests: payload_start == 0
+        // is only produced by the test harness; production payloads come from
+        // `common_payload_start` (always > 0) and must never use these fixed offsets,
+        // which would otherwise emit garbage coordinates for real drawings.
         let y = TchBitReader::new(payload, payload_start + 84).read_raw_double();
         let x = TchBitReader::new(payload, payload_start + 152).read_raw_double();
         if let (Some(x), Some(y)) = (x, y) {
@@ -827,6 +972,7 @@ fn read_tch_text_with_end(
             height,
         });
     }
+    let first_content_only = dxf_name.eq_ignore_ascii_case("TCH_DRAWINGNAME");
     let mut best: Option<(String, i64)> = None;
     for _ in 0..MAX_PROPERTY_ENTRIES {
         if r.position >= stream_end {
@@ -836,23 +982,32 @@ fn read_tch_text_with_end(
             break;
         };
         let end_bit = r.position;
-        if is_text_content(&text)
-            && best
+        if is_text_content(&text) {
+            if first_content_only {
+                // Drawing name stream layout: GUID, title, scale text. Keep the title
+                // rather than the longest string (which could be "1:250").
+                if best.is_none() {
+                    best = Some((text.clone(), end_bit));
+                }
+            } else if best
                 .as_ref()
                 .is_none_or(|(b, _)| text.chars().count() > b.chars().count())
-        {
-            best = Some((text, end_bit));
+            {
+                best = Some((text, end_bit));
+            }
         }
     }
     let (value, value_end) = match best {
         Some((v, e)) => (Some(v), Some(e)),
         None => (None, None),
     };
-    let height = value_end.zip(scale).and_then(|(e, s)| {
-        let mut hr = TchBitReader::new(payload, e);
-        let scaled = read_streamed_double(&mut hr, OBJECT_XOR)?;
-        let h = scaled * s;
-        finite_pos(h).then_some(h)
+    let height = geom_height.or_else(|| {
+        value_end.zip(scale).and_then(|(e, s)| {
+            let mut hr = TchBitReader::new(payload, e);
+            let scaled = read_streamed_double(&mut hr, OBJECT_XOR)?;
+            let h = scaled * s;
+            finite_pos(h).then_some(h)
+        })
     });
     Some(TchText {
         insertion_point,
@@ -3167,6 +3322,553 @@ pub fn decode_entity_with_stream(
     }
 }
 
+#[inline]
+fn raw_f64_at(raw: &[u8], bit: i64) -> Option<f64> {
+    if bit < 0 {
+        return None;
+    }
+    let value = TchBitReader::new(raw, bit).read_raw_double()?;
+    value.is_finite().then_some(value)
+}
+
+#[inline]
+fn bit_f64_at(raw: &[u8], bit: i64) -> Option<(f64, u8)> {
+    if bit < 0 {
+        return None;
+    }
+    TchBitReader::new(raw, bit).read_bit_double_strict()
+}
+
+const NON_0C13_MAX_COORD: f64 = 1.0e8;
+const NON_0C13_MAX_MODEL_HEIGHT: f64 = 1.0e7;
+
+fn valid_non_0c13_xy(point: [f64; 2]) -> bool {
+    point[0].is_finite()
+        && point[1].is_finite()
+        && point[0].abs() <= NON_0C13_MAX_COORD
+        && point[1].abs() <= NON_0C13_MAX_COORD
+}
+
+fn read_non_0c13_scale(raw: &[u8], ps: i64) -> Option<f64> {
+    let scale = TchBitReader::new(raw, ps + 8).read_bit_double()?;
+    (scale.is_finite() && scale > 0.0 && scale <= 1.0e6).then_some(scale)
+}
+
+fn model_height(paper_height: f64, scale: f64) -> Option<f64> {
+    if !(paper_height.is_finite() && paper_height > 1.0e-3 && paper_height < 1.0e5) {
+        return None;
+    }
+    let height = paper_height * scale;
+    (height.is_finite() && height > 0.0 && height <= NON_0C13_MAX_MODEL_HEIGHT).then_some(height)
+}
+
+/// T20 2007+ `TCH_COORD`: inline survey-coordinate annotation. Fields verified on
+/// 12/12 GM objects: anchor at +196/+260, label elbow at +452/+516, paper height
+/// at +96, and the "no manual width" sentinels -1000 / 100000 at +590 / +656.
+fn decode_non_0c13_coord(raw: &[u8], ps: i64) -> Option<([f64; 2], [f64; 2], f64, f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let paper_h = raw_f64_at(raw, ps + 96)?;
+    let height = model_height(paper_h, scale)?;
+    let anchor = [
+        raw_f64_at(raw, ps + 196)?,
+        raw_f64_at(raw, ps + 260)?,
+    ];
+    let elbow = [
+        raw_f64_at(raw, ps + 452)?,
+        raw_f64_at(raw, ps + 516)?,
+    ];
+    if !valid_non_0c13_xy(anchor) || !valid_non_0c13_xy(elbow) {
+        return None;
+    }
+    if anchor[0] == 0.0 && anchor[1] == 0.0 {
+        return None;
+    }
+    let min_width = raw_f64_at(raw, ps + 590)?;
+    let max_width = raw_f64_at(raw, ps + 656)?;
+    if (min_width + 1000.0).abs() > 1e-3 || (max_width - 100_000.0).abs() > 1e-3 {
+        return None;
+    }
+    Some((anchor, elbow, height, scale))
+}
+
+/// T20 2007+ `TCH_NORTHTHUMB`: two raw doubles at +30/+94 (X, Y), then
+/// `BitDouble paper_radius` at +158 and `BitDouble angle_rad` at +224.
+fn decode_non_0c13_norththumb(raw: &[u8], ps: i64) -> Option<([f64; 2], f64, f64, f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let position = [
+        raw_f64_at(raw, ps + 30)?,
+        raw_f64_at(raw, ps + 94)?,
+    ];
+    if !valid_non_0c13_xy(position) || (position[0] == 0.0 && position[1] == 0.0) {
+        return None;
+    }
+    let (paper_radius, radius_sel) = bit_f64_at(raw, ps + 158)?;
+    if !(radius_sel == 0 || radius_sel == 1)
+        || !(paper_radius.is_finite() && paper_radius > 1.0e-3 && paper_radius < 1.0e4)
+    {
+        return None;
+    }
+    let (angle_rad, angle_sel) = bit_f64_at(raw, ps + 224)?;
+    if !(angle_sel == 0 || angle_sel == 1) || !angle_rad.is_finite() || angle_rad.abs() > 1.0e4 {
+        return None;
+    }
+    Some((position, paper_radius, angle_rad, scale))
+}
+
+/// T20 2007+ `TCH_RUPTURE`: four raw doubles at +94/+158/+222/+286 (x0, y0, x1, y1).
+fn decode_non_0c13_rupture(raw: &[u8], ps: i64) -> Option<([f64; 2], [f64; 2], f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let start = [
+        raw_f64_at(raw, ps + 94)?,
+        raw_f64_at(raw, ps + 158)?,
+    ];
+    let end = [
+        raw_f64_at(raw, ps + 222)?,
+        raw_f64_at(raw, ps + 286)?,
+    ];
+    if !valid_non_0c13_xy(start) || !valid_non_0c13_xy(end) {
+        return None;
+    }
+    let len = (end[0] - start[0]).hypot(end[1] - start[1]);
+    if !(len.is_finite() && len > 1.0e-6) {
+        return None;
+    }
+    Some((start, end, scale))
+}
+
+/// Scan the unique `(X0, Y0) + 66-bit gap + (X1, Y1)` raw-double pair of a
+/// T20 2007+ `TCH_ARROW` (base at +276 GM / +212 JD). Returns `(p0, p1)`.
+fn find_non_0c13_arrow_points(
+    raw: &[u8],
+    ps: i64,
+    scan_end: i64,
+) -> Option<([f64; 2], [f64; 2])> {
+    let bits = raw.len() as i64 * 8;
+    let limit = scan_end.min(bits).checked_sub(194 + 64)?;
+    if ps > limit {
+        return None;
+    }
+    let mut hit: Option<([f64; 2], [f64; 2])> = None;
+    let mut o = ps;
+    while o <= limit {
+        let values = (
+            raw_f64_at(raw, o),
+            raw_f64_at(raw, o + 64),
+            raw_f64_at(raw, o + 130),
+            raw_f64_at(raw, o + 194),
+        );
+        if let (Some(x0), Some(y0), Some(x1), Some(y1)) = values {
+            if [x0, y0, x1, y1]
+                .iter()
+                .all(|v| v.abs() > 1.0 && v.abs() <= 1.0e7)
+            {
+                let p0 = [x0, y0];
+                let p1 = [x1, y1];
+                let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+                if len.is_finite() && len > 1.0e-6 {
+                    if hit.is_some() {
+                        return None;
+                    }
+                    hit = Some((p0, p1));
+                }
+            }
+        }
+        o += 1;
+    }
+    hit
+}
+
+/// T20 2007+ `TCH_ARROW`: paper height at +96; coordinates recovered by the
+/// unique `(X0,Y0) / (X1,Y1)` pair scan.
+fn decode_non_0c13_arrow(
+    raw: &[u8],
+    ps: i64,
+    scan_end: i64,
+) -> Option<([f64; 2], [f64; 2], f64, f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let paper_h = raw_f64_at(raw, ps + 96)?;
+    let height = model_height(paper_h, scale)?;
+    let (p0, p1) = find_non_0c13_arrow_points(raw, ps, scan_end)?;
+    Some((p0, p1, height, scale))
+}
+
+/// T20 2007+ `TCH_COMPOSING` RD2 layout (observed on 8 objects whose compressed
+/// point triples yielded no anchor): four raw doubles at +338/+402/+466/+530.
+fn decode_non_0c13_composing(
+    raw: &[u8],
+    ps: i64,
+    scan_end: i64,
+) -> Option<([f64; 2], [f64; 2], f64)> {
+    if ps + 530 + 64 > scan_end.min(raw.len() as i64 * 8) {
+        return None;
+    }
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let start = [
+        raw_f64_at(raw, ps + 338)?,
+        raw_f64_at(raw, ps + 402)?,
+    ];
+    let end = [
+        raw_f64_at(raw, ps + 466)?,
+        raw_f64_at(raw, ps + 530)?,
+    ];
+    if !valid_non_0c13_xy(start) || !valid_non_0c13_xy(end) {
+        return None;
+    }
+    let len = (end[0] - start[0]).hypot(end[1] - start[1]);
+    if !(len.is_finite() && len > 1.0e-6) {
+        return None;
+    }
+    Some((start, end, scale))
+}
+
+/// T20 2007+ `TCH_DRAWINGINDEX`: three verified subtype layouts. Returns
+/// `(center, model_text_height, scale, paper_radius)`. The `0x21801017` subtype
+/// only has its center/text-height verified here, so radius stays `None`.
+fn decode_non_0c13_drawingindex(
+    raw: &[u8],
+    ps: i64,
+) -> Option<([f64; 2], f64, f64, Option<f64>)> {
+    let hdr34 = TchBitReader::new(raw, ps).read_bits(34)?;
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let (center, paper_h, radius) = match hdr34 {
+        0x2180_2414 => {
+            let (x, x_sel) = bit_f64_at(raw, ps + 342)?;
+            let (y, y_sel) = bit_f64_at(raw, ps + 408)?;
+            if x_sel != 0 || y_sel != 0 {
+                return None;
+            }
+            let paper_h = raw_f64_at(raw, ps + 478)?;
+            let radius = raw_f64_at(raw, ps + 544)
+                .filter(|r| r.is_finite() && *r > 0.1 && *r < 1.0e4);
+            ([x, y], paper_h, radius)
+        }
+        0x2180_1017 => {
+            let (x, x_sel) = bit_f64_at(raw, ps + 686)?;
+            let (y, y_sel) = bit_f64_at(raw, ps + 752)?;
+            if x_sel != 0 || y_sel != 0 {
+                return None;
+            }
+            let paper_h = raw_f64_at(raw, ps + 822)?;
+            ([x, y], paper_h, None)
+        }
+        0x2000_0000 => {
+            let x = raw_f64_at(raw, ps + 568)?;
+            let y = raw_f64_at(raw, ps + 632)?;
+            let paper_h = raw_f64_at(raw, ps + 830)?;
+            let radius = raw_f64_at(raw, ps + 896)
+                .filter(|r| r.is_finite() && *r > 0.1 && *r < 1.0e4);
+            ([x, y], paper_h, radius)
+        }
+        _ => return None,
+    };
+    if !valid_non_0c13_xy(center) || (center[0] == 0.0 && center[1] == 0.0) {
+        return None;
+    }
+    let height = model_height(paper_h, scale)?;
+    Some((center, height, scale, radius))
+}
+
+/// T20 2007+ `TCH_INDEXPOINTER`: unique run of four raw doubles `(p1.x, p1.y,
+/// p2.x, p2.y)` followed by `BitDouble paper_radius` at +256 and preceded by
+/// `BitDouble paper_height` at -94. Returns `(center, tail, height, radius, scale)`.
+fn decode_non_0c13_indexpointer(
+    raw: &[u8],
+    ps: i64,
+    scan_end: i64,
+) -> Option<([f64; 2], [f64; 2], f64, f64, f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let bits = raw.len() as i64 * 8;
+    let limit = scan_end.min(bits).checked_sub(258 + 64)?;
+    let start = ps.checked_add(94)?;
+    if start > limit {
+        return None;
+    }
+    let mut hit: Option<([f64; 2], [f64; 2], f64, f64)> = None;
+    let mut o = start;
+    while o <= limit {
+        let values = (
+            raw_f64_at(raw, o),
+            raw_f64_at(raw, o + 64),
+            raw_f64_at(raw, o + 128),
+            raw_f64_at(raw, o + 192),
+        );
+        if let (Some(x0), Some(y0), Some(x1), Some(y1)) = values {
+            if [x0, y0, x1, y1]
+                .iter()
+                .all(|v| v.abs() > 1.0 && v.abs() <= NON_0C13_MAX_COORD)
+            {
+                let center = [x0, y0];
+                let tail = [x1, y1];
+                let len = (tail[0] - center[0]).hypot(tail[1] - center[1]);
+                if len.is_finite() && len > 1.0 && len < 1.0e4 {
+                    if let Some((radius, 0)) = bit_f64_at(raw, o + 256) {
+                        if radius.is_finite() && radius > 0.1 && radius < 100.0 {
+                            if let Some((paper_h, 0)) = bit_f64_at(raw, o - 94) {
+                                if paper_h.is_finite() && paper_h > 0.1 && paper_h < 500.0 {
+                                    if hit.is_some() {
+                                        return None;
+                                    }
+                                    hit = Some((center, tail, paper_h, radius));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        o += 1;
+    }
+    let (center, tail, paper_h, radius) = hit?;
+    let height = model_height(paper_h, scale)?;
+    Some((center, tail, height, radius, scale))
+}
+
+/// T20 2007+ `TCH_SYMB_SECTION`: the one verified object has its two section-line
+/// endpoints as four raw doubles at +262/+326/+390/+454 (same Y), with the
+/// stored rotation `3π/2` at +190 and paper text height at +1032. The guard is
+/// intentionally tight; other layouts stay undecoded instead of guessing.
+fn decode_non_0c13_symb_section(
+    raw: &[u8],
+    ps: i64,
+) -> Option<([f64; 2], [f64; 2], f64, f64)> {
+    let scale = read_non_0c13_scale(raw, ps)?;
+    let angle = raw_f64_at(raw, ps + 190)?;
+    if (angle - 1.5 * std::f64::consts::PI).abs() > 1e-6 {
+        return None;
+    }
+    let p0 = [
+        raw_f64_at(raw, ps + 262)?,
+        raw_f64_at(raw, ps + 326)?,
+    ];
+    let p1 = [
+        raw_f64_at(raw, ps + 390)?,
+        raw_f64_at(raw, ps + 454)?,
+    ];
+    if !valid_non_0c13_xy(p0) || !valid_non_0c13_xy(p1) {
+        return None;
+    }
+    if (p0[1] - p1[1]).abs() > 1e-6 {
+        return None;
+    }
+    let len = (p1[0] - p0[0]).hypot(p1[1] - p0[1]);
+    if !(len.is_finite() && len > 1.0e-6) {
+        return None;
+    }
+    if p0[0].abs() < 1.0 && p0[1].abs() < 1.0 {
+        return None;
+    }
+    let paper_h = raw_f64_at(raw, ps + 1032)?;
+    let height = model_height(paper_h, scale)?;
+    Some((p0, p1, height, scale))
+}
+
+/// Apply verified T20 2007+ (AC1032, non-0c13) inline geometry to a fallback-decoded
+/// entity, preserving its existing label/properties/text_items. Only writes fields
+/// backed by verified byte layouts; when a layout does not match, the entity keeps
+/// whatever the conservative fallback produced.
+pub(crate) fn apply_non_0c13_geometry(
+    dxf_name: &str,
+    raw: &[u8],
+    payload_start: i64,
+    stream_start: Option<i64>,
+    dec: &mut TarchDecodedEntity,
+) {
+    let bits = raw.len() as i64 * 8;
+    if payload_start < 0 || payload_start >= bits {
+        return;
+    }
+    let scan_end = stream_start.unwrap_or(bits).min(bits);
+    let upper = dxf_name.to_ascii_uppercase();
+    match upper.as_str() {
+        "TCH_COORD" => {
+            let Some((anchor, elbow, height, scale)) = decode_non_0c13_coord(raw, payload_start)
+            else {
+                return;
+            };
+            dec.start = Some(anchor);
+            dec.center = Some(anchor);
+            dec.end = Some(elbow);
+            dec.points = vec![anchor, elbow];
+            dec.height = Some(height);
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.label = Some(format!("X={:.3}\nY={:.3}", anchor[1], anchor[0]));
+            dec.properties
+                .insert("survey_x".to_string(), Some(format!("{:.3}", anchor[1])));
+            dec.properties
+                .insert("survey_y".to_string(), Some(format!("{:.3}", anchor[0])));
+            dec.properties.insert(
+                "label_pt".to_string(),
+                Some(format!("{:.3},{:.3}", elbow[0], elbow[1])),
+            );
+            dec.decoded_from = "tch_t20_coord";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_NORTHTHUMB" => {
+            let Some((position, paper_radius, angle_rad, scale)) =
+                decode_non_0c13_norththumb(raw, payload_start)
+            else {
+                return;
+            };
+            dec.center = Some(position);
+            dec.start = Some(position);
+            let model_radius = paper_radius * scale;
+            dec.width = (model_radius.is_finite() && model_radius > 0.0)
+                .then_some(model_radius);
+            dec.rotation_deg = Some(angle_rad.to_degrees());
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.properties
+                .insert("paper_radius".to_string(), Some(format!("{paper_radius}")));
+            dec.decoded_from = "tch_t20_norththumb";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_RUPTURE" => {
+            let Some((start, end, scale)) = decode_non_0c13_rupture(raw, payload_start) else {
+                return;
+            };
+            dec.start = Some(start);
+            dec.end = Some(end);
+            dec.center = Some([
+                0.5 * (start[0] + end[0]),
+                0.5 * (start[1] + end[1]),
+            ]);
+            dec.points = vec![start, end];
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.decoded_from = "tch_t20_rupture";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_ARROW" => {
+            let Some((p0, p1, height, scale)) =
+                decode_non_0c13_arrow(raw, payload_start, scan_end)
+            else {
+                return;
+            };
+            dec.start = Some(p0);
+            dec.end = Some(p1);
+            dec.center = Some(p1);
+            dec.points = vec![p0, p1];
+            dec.height = Some(height);
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.detail_polylines.clear();
+            dec.detail_polylines.push(crate::protocol::CustomPolyline {
+                points: vec![p0, p1],
+                closed: false,
+            });
+            if let Some(head) = build_arrow_head_polyline(p0, p1, height) {
+                dec.detail_polylines.push(head);
+            }
+            dec.extra_texts.clear();
+            if let Some(label) = dec.label.clone().map(|s| s.trim().to_string()) {
+                if !label.is_empty() {
+                    let (dx, dy) = (p1[0] - p0[0], p1[1] - p0[1]);
+                    let seg_len = dx.hypot(dy);
+                    if seg_len.is_finite() && seg_len > 0.0 {
+                        let dir = dy.atan2(dx);
+                        let rot = crate::protocol::upright_rotation_rad(dir);
+                        let (nx, ny) = (-rot.sin(), rot.cos());
+                        let mid = [0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])];
+                        dec.extra_texts.push(crate::protocol::CustomTextSpan {
+                            text: label,
+                            anchor: [
+                                mid[0] + nx * 0.2 * height,
+                                mid[1] + ny * 0.2 * height,
+                            ],
+                            height,
+                            rotation_rad: rot,
+                            align_x: 0.5,
+                            align_y: 0.0,
+                            wrap_width: None,
+                            box_height: None,
+                            line_step: None,
+                            width_factor: None,
+                        });
+                    }
+                }
+            }
+            dec.decoded_from = "tch_t20_arrow";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_COMPOSING" => {
+            if dec.center.is_some() {
+                return;
+            }
+            let Some((start, end, scale)) =
+                decode_non_0c13_composing(raw, payload_start, scan_end)
+            else {
+                return;
+            };
+            dec.start = Some(start);
+            dec.center = Some(start);
+            dec.end = Some(end);
+            dec.points = vec![start, end];
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.decoded_from = "tch_t20_composing";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_DRAWINGINDEX" => {
+            let Some((center, height, scale, radius)) =
+                decode_non_0c13_drawingindex(raw, payload_start)
+            else {
+                return;
+            };
+            dec.center = Some(center);
+            dec.height = Some(height);
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.width = radius
+                .map(|r| r * scale)
+                .filter(|w| w.is_finite() && *w > 0.0);
+            if let Some(radius) = radius {
+                dec.properties
+                    .insert("paper_radius".to_string(), Some(format!("{:.3}", radius)));
+            } else {
+                dec.properties.remove("paper_radius");
+            }
+            dec.decoded_from = "tch_t20_drawingindex";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_INDEXPOINTER" => {
+            let Some((center, tail, height, radius, scale)) =
+                decode_non_0c13_indexpointer(raw, payload_start, scan_end)
+            else {
+                return;
+            };
+            dec.start = Some(center);
+            dec.end = Some(tail);
+            dec.center = Some(center);
+            dec.points = vec![center, tail];
+            dec.height = Some(height);
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.properties
+                .insert("paper_radius".to_string(), Some(format!("{:.3}", radius)));
+            dec.decoded_from = "tch_t20_indexpointer";
+            dec.experimental_heuristic = false;
+        }
+        "TCH_SYMB_SECTION" => {
+            let Some((p0, p1, height, scale)) =
+                decode_non_0c13_symb_section(raw, payload_start)
+            else {
+                return;
+            };
+            dec.start = Some(p0);
+            dec.end = Some(p1);
+            dec.center = Some([0.5 * (p0[0] + p1[0]), 0.5 * (p0[1] + p1[1])]);
+            dec.points = vec![p0, p1];
+            dec.height = Some(height);
+            dec.object_scale = Some(scale);
+            dec.object_scale_source = Some("inline_object_scale".to_string());
+            dec.decoded_from = "tch_t20_symb_section";
+            dec.experimental_heuristic = false;
+        }
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4705,5 +5407,276 @@ mod tests {
         assert_eq!(stub.detail_polylines.len(), 1);
         assert_eq!(stub.start, Some([1_134_154.9, 68_693.2]));
         assert_eq!(stub.end, Some([1_134_154.9, 62_453.2]));
+    }
+
+    /// Random-access bit buffer for building synthetic T20 inline payloads.
+    struct TestBits(Vec<u8>);
+
+    impl TestBits {
+        fn new(bit_len: usize) -> Self {
+            Self(vec![0u8; bit_len])
+        }
+        fn put(&mut self, pos: i64, value: u64, n: usize) {
+            for i in 0..n {
+                self.0[pos as usize + i] = ((value >> (n - 1 - i)) & 1) as u8;
+            }
+        }
+        fn raw(&mut self, pos: i64, value: f64) {
+            for (i, byte) in value.to_le_bytes().iter().enumerate() {
+                self.put(pos + 8 * i as i64, *byte as u64, 8);
+            }
+        }
+        fn bd(&mut self, pos: i64, value: f64) {
+            if value == 0.0 {
+                self.put(pos, 2, 2);
+            } else if value == 1.0 {
+                self.put(pos, 1, 2);
+            } else {
+                self.put(pos, 0, 2);
+                self.raw(pos + 2, value);
+            }
+        }
+        fn bytes(&self) -> Vec<u8> {
+            let mut out = vec![0u8; self.0.len().div_ceil(8)];
+            for (i, &b) in self.0.iter().enumerate() {
+                if b != 0 {
+                    out[i / 8] |= 0x80 >> (i % 8);
+                }
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn t20_non_0c13_text_layout_recovers_point_height_and_rejects_ambiguity() {
+        let ps = 16_i64;
+        let o = 120_i64;
+        let mut bits = TestBits::new(4096);
+        bits.bd(ps + 8, 2.0);
+        bits.put(o - 2, 2, 2);
+        bits.put(o, 0, 2);
+        bits.raw(o + 2, 1234.5);
+        bits.put(o + 66, 0, 2);
+        bits.raw(o + 68, 6789.25);
+        bits.put(o + 132, 2, 2);
+        bits.put(o + 134, 0, 2);
+        bits.raw(o + 136, 3.5);
+        let raw = bits.bytes();
+        let (point, height) = scan_non_0c13_text_layout(&raw, ps, 4096).expect("text layout");
+        assert_eq!(point, [1234.5, 6789.25]);
+        assert!((height - 7.0).abs() < 1e-9);
+
+        // A second valid tuple makes the scan ambiguous and must fail closed.
+        let o2 = 400_i64;
+        bits.put(o2 - 2, 2, 2);
+        bits.put(o2, 0, 2);
+        bits.raw(o2 + 2, 11.0);
+        bits.put(o2 + 66, 0, 2);
+        bits.raw(o2 + 68, 22.0);
+        bits.put(o2 + 132, 2, 2);
+        bits.put(o2 + 134, 0, 2);
+        bits.raw(o2 + 136, 1.5);
+        assert!(scan_non_0c13_text_layout(&bits.bytes(), ps, 4096).is_none());
+
+        // Empty/zero payload never yields a guessed point.
+        assert!(scan_non_0c13_text_layout(&[0u8; 256], ps, 2048).is_none());
+    }
+
+    #[test]
+    fn t20_non_0c13_drawingname_skips_style_noise_and_reads_title_point() {
+        let ps = 16_i64;
+        let mut bits = TestBits::new(4096);
+        bits.bd(ps + 8, 5.0);
+        let style = 360_i64;
+        for (i, v) in [7.0_f64, 5.0, 0.7, 0.6].iter().enumerate() {
+            bits.bd(style + 66 * i as i64, *v);
+        }
+        // Noise pair before style_end (style-like values around a small point)
+        // must not be picked as the title insertion point.
+        let noise = 100;
+        bits.put(noise, 0, 2);
+        bits.raw(noise + 2, 3_204_284.113);
+        bits.put(noise + 66, 0, 2);
+        bits.raw(noise + 68, 3_456_071.434);
+        bits.put(noise + 132, 2, 2);
+        let c = style + 264 + 36;
+        bits.put(c, 0, 2);
+        bits.raw(c + 2, 5921.6005);
+        bits.put(c + 66, 0, 2);
+        bits.raw(c + 68, 913.2546);
+        bits.put(c + 132, 2, 2);
+        let raw = bits.bytes();
+        let (point, height) =
+            scan_non_0c13_drawingname_layout(&raw, ps, 4096).expect("drawingname layout");
+        assert_eq!(point, [5921.6005, 913.2546]);
+        assert!((height - 35.0).abs() < 1e-9);
+        assert!(scan_non_0c13_drawingname_layout(&[0u8; 512], ps, 4096).is_none());
+    }
+
+    #[test]
+    fn t20_non_0c13_fixed_layout_decoders_verify_offsets_and_guards() {
+        let ps = 16_i64;
+        let len = 4096;
+
+        // TCH_COORD
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 0.2);
+        bits.raw(ps + 96, 3.5);
+        bits.raw(ps + 196, 460457.3);
+        bits.raw(ps + 260, 3329022.937);
+        bits.raw(ps + 452, 460459.249);
+        bits.raw(ps + 516, 3329023.818);
+        bits.raw(ps + 590, -1000.0);
+        bits.raw(ps + 656, 100000.0);
+        let (anchor, elbow, height, scale) =
+            decode_non_0c13_coord(&bits.bytes(), ps).expect("coord");
+        assert_eq!(anchor, [460457.3, 3329022.937]);
+        assert_eq!(elbow, [460459.249, 3329023.818]);
+        assert!((height - 0.7).abs() < 1e-9);
+        assert!((scale - 0.2).abs() < 1e-9);
+        // Missing sentinel fails closed.
+        bits.raw(ps + 590, -999.0);
+        assert!(decode_non_0c13_coord(&bits.bytes(), ps).is_none());
+
+        // TCH_NORTHTHUMB
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 1.0);
+        bits.raw(ps + 30, 6124.334);
+        bits.raw(ps + 94, 1319.486);
+        bits.bd(ps + 158, 12.0);
+        bits.bd(ps + 224, std::f64::consts::FRAC_PI_2);
+        let (pos, radius, angle, scale) =
+            decode_non_0c13_norththumb(&bits.bytes(), ps).expect("norththumb");
+        assert_eq!(pos, [6124.334, 1319.486]);
+        assert!((radius - 12.0).abs() < 1e-9);
+        assert!((angle - std::f64::consts::FRAC_PI_2).abs() < 1e-9);
+        assert!((scale - 1.0).abs() < 1e-9);
+
+        // TCH_RUPTURE
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 20.0);
+        bits.raw(ps + 94, 429384.489);
+        bits.raw(ps + 158, 197559.910);
+        bits.raw(ps + 222, 429384.489);
+        bits.raw(ps + 286, 197047.127);
+        let (start, end, scale) = decode_non_0c13_rupture(&bits.bytes(), ps).expect("rupture");
+        assert_eq!(start, [429384.489, 197559.910]);
+        assert_eq!(end, [429384.489, 197047.127]);
+        assert!((scale - 20.0).abs() < 1e-9);
+
+        // TCH_COMPOSING RD2 layout
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 20.0);
+        bits.raw(ps + 338, 434332.509);
+        bits.raw(ps + 402, 198716.300);
+        bits.raw(ps + 466, 434332.014);
+        bits.raw(ps + 530, 199246.404);
+        let (start, end, scale) =
+            decode_non_0c13_composing(&bits.bytes(), ps, len as i64).expect("composing");
+        assert_eq!(start, [434332.509, 198716.300]);
+        assert_eq!(end, [434332.014, 199246.404]);
+        assert!((scale - 20.0).abs() < 1e-9);
+
+        // TCH_SYMB_SECTION
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 20.0);
+        bits.raw(ps + 190, 1.5 * std::f64::consts::PI);
+        bits.raw(ps + 262, 428499.4877);
+        bits.raw(ps + 326, 200058.3072);
+        bits.raw(ps + 390, 432329.8978);
+        bits.raw(ps + 454, 200058.3072);
+        bits.raw(ps + 1032, 3.5);
+        let (p0, p1, height, scale) =
+            decode_non_0c13_symb_section(&bits.bytes(), ps).expect("symb section");
+        assert_eq!(p0, [428499.4877, 200058.3072]);
+        assert_eq!(p1, [432329.8978, 200058.3072]);
+        assert!((height - 70.0).abs() < 1e-9);
+        assert!((scale - 20.0).abs() < 1e-9);
+        // Non-horizontal section lines are rejected rather than guessed.
+        bits.raw(ps + 454, 200059.0);
+        assert!(decode_non_0c13_symb_section(&bits.bytes(), ps).is_none());
+    }
+
+    #[test]
+    fn t20_non_0c13_scanned_and_variant_decoders_require_unique_layouts() {
+        let ps = 16_i64;
+        let len = 4096;
+        let len_bits = len as i64;
+
+        // TCH_ARROW
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 0.2);
+        bits.raw(ps + 96, 3.5);
+        let b = 300_i64;
+        bits.raw(b, 460430.853);
+        bits.raw(b + 64, 3328952.778);
+        bits.raw(b + 130, 460431.671);
+        bits.raw(b + 194, 3328954.883);
+        let (p0, p1, height, scale) =
+            decode_non_0c13_arrow(&bits.bytes(), ps, len_bits).expect("arrow");
+        assert_eq!(p0, [460430.853, 3328952.778]);
+        assert_eq!(p1, [460431.671, 3328954.883]);
+        assert!((height - 0.7).abs() < 1e-9);
+        assert!((scale - 0.2).abs() < 1e-9);
+
+        // TCH_INDEXPOINTER
+        let mut bits = TestBits::new(len);
+        bits.bd(ps + 8, 1.0);
+        let o = 220_i64;
+        bits.raw(o, 6520.453);
+        bits.raw(o + 64, 1240.996);
+        bits.raw(o + 128, 6510.345);
+        bits.raw(o + 192, 1252.789);
+        bits.bd(o + 256, 5.0);
+        bits.bd(o - 94, 3.5);
+        let (center, tail, height, radius, scale) =
+            decode_non_0c13_indexpointer(&bits.bytes(), ps, len_bits).expect("indexpointer");
+        assert_eq!(center, [6520.453, 1240.996]);
+        assert_eq!(tail, [6510.345, 1252.789]);
+        assert!((height - 3.5).abs() < 1e-9);
+        assert!((radius - 5.0).abs() < 1e-9);
+        assert!((scale - 1.0).abs() < 1e-9);
+
+        // TCH_DRAWINGINDEX subtype 0x21802414 (scale selector 01 => 1.0 in header)
+        let mut bits = TestBits::new(len);
+        bits.put(ps, 0x2180_2414, 34);
+        bits.bd(ps + 342, 1114.247);
+        bits.bd(ps + 408, 5.0);
+        bits.raw(ps + 478, 3.5);
+        bits.raw(ps + 544, 9.0);
+        let (center, height, scale, radius) =
+            decode_non_0c13_drawingindex(&bits.bytes(), ps).expect("drawingindex A");
+        assert_eq!(center, [1114.247, 5.0]);
+        assert!((height - 3.5).abs() < 1e-9);
+        assert!((scale - 1.0).abs() < 1e-9);
+        assert_eq!(radius, Some(9.0));
+
+        // TCH_DRAWINGINDEX subtype 0x21801017: center verified, radius stays unknown.
+        let mut bits = TestBits::new(len);
+        bits.put(ps, 0x2180_1017, 34);
+        bits.bd(ps + 686, 1014.456);
+        bits.bd(ps + 752, 5.0);
+        bits.raw(ps + 822, 3.5);
+        let (center, height, scale, radius) =
+            decode_non_0c13_drawingindex(&bits.bytes(), ps).expect("drawingindex B");
+        assert_eq!(center, [1014.456, 5.0]);
+        assert!((height - 3.5).abs() < 1e-9);
+        assert!((scale - 1.0).abs() < 1e-9);
+        assert_eq!(radius, None);
+
+        // TCH_DRAWINGINDEX subtype 0x20000000 with raw scale 20.
+        let mut bits = TestBits::new(len);
+        bits.put(ps, 0x2000_0000, 34);
+        bits.bd(ps + 8, 20.0);
+        bits.raw(ps + 568, 442727.8574);
+        bits.raw(ps + 632, 193733.0967);
+        bits.raw(ps + 830, 3.5);
+        bits.raw(ps + 896, 9.0);
+        let (center, height, scale, radius) =
+            decode_non_0c13_drawingindex(&bits.bytes(), ps).expect("drawingindex C");
+        assert_eq!(center, [442727.8574, 193733.0967]);
+        assert!((height - 70.0).abs() < 1e-9);
+        assert!((scale - 20.0).abs() < 1e-9);
+        assert_eq!(radius, Some(9.0));
     }
 }

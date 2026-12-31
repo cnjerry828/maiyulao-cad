@@ -736,7 +736,21 @@ fn decode_dwg_tarch_single_scan(
             return Some(dec);
         }
     }
-    decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, dim_scale, Some(stream))
+    let mut decoded =
+        decode_binary_tarch_fields_with_stream(dxf_name, raw, entity_mode, dim_scale, Some(stream))?;
+    if let (Some(ver), Some(ps)) = (version, payload_start) {
+        if !crate::domains::tarch_tch::is_t20_0c13_header(raw, ps) {
+            let _ = ver;
+            crate::domains::tarch_tch::apply_non_0c13_geometry(
+                dxf_name,
+                raw,
+                ps,
+                stream.map(|s| s.0),
+                &mut decoded,
+            );
+        }
+    }
+    Some(decoded)
 }
 
 pub fn decode_binary_tarch_entity_scaled(
@@ -1694,7 +1708,10 @@ fn other_or_symbol_outline(e: &TarchDecodedEntity) -> Option<(Vec<[f64; 2]>, boo
     if cls == "TCH_EFITTING" {
         return Some((equipment_outline_pts(e)?, true, 0.9));
     }
-    if matches!(cls.as_str(), "TCH_CABLETRY" | "TCH_CUT" | "TCH_COMPOSING") {
+    if matches!(
+        cls.as_str(),
+        "TCH_CABLETRY" | "TCH_CUT" | "TCH_COMPOSING" | "TCH_RUPTURE"
+    ) {
         return Some((vec![e.start?, e.end?], false, 1.0));
     }
     if cls == "TCH_DRAWINGINDEX" {
@@ -2267,7 +2284,10 @@ fn push_label_texts(
     let Some(label) = e.label.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
         return;
     };
-    if matches!(cls, "TCH_SHEET" | "TCH_MTEXT" | "TCH_DRAWINGNAME")
+    if matches!(
+        cls,
+        "TCH_SHEET" | "TCH_MTEXT" | "TCH_DRAWINGNAME" | "TCH_ARROW"
+    )
         && !e.extra_texts.is_empty()
         && e.extra_texts.iter().any(|t| t.text.trim() == label)
     {
@@ -4093,6 +4113,53 @@ mod enabler_tests {
             enabler.decode_rich_entity(&empty_raw),
             RichDecodeOutcome::Empty
         ));
+    }
+
+    #[test]
+    fn r2_t20_recovered_arrow_and_rupture_emit_deduped_geometry() {
+        let mut arrow = empty_tarch_entity("TCH_ARROW", TarchEntityKind::Symbol, "test");
+        arrow.start = Some([0.0, 0.0]);
+        arrow.end = Some([100.0, 0.0]);
+        arrow.center = Some([100.0, 0.0]);
+        arrow.height = Some(2.0);
+        arrow.object_scale = Some(1.0);
+        arrow.label = Some("i=5%".to_string());
+        arrow.detail_polylines = vec![
+            crate::protocol::CustomPolyline {
+                points: vec![[0.0, 0.0], [100.0, 0.0]],
+                closed: false,
+            },
+            crate::protocol::CustomPolyline {
+                points: vec![[98.0, 0.5], [100.0, 0.0], [98.0, -0.5]],
+                closed: false,
+            },
+        ];
+        arrow.extra_texts = vec![crate::protocol::CustomTextSpan {
+            text: "i=5%".to_string(),
+            anchor: [50.0, 0.4],
+            height: 2.0,
+            rotation_rad: 0.0,
+            align_x: 0.5,
+            align_y: 0.0,
+            wrap_width: None,
+            box_height: None,
+            line_step: None,
+            width_factor: None,
+        }];
+        let rend = renderable(&arrow, 1.0, false);
+        assert_eq!(rend.strokes.len(), 2);
+        // Rotated extra label is painted once; the legacy center label must not duplicate it.
+        assert_eq!(rend.texts.len(), 1);
+        assert_eq!(rend.texts[0].text, "i=5%");
+
+        let mut rupture = empty_tarch_entity("TCH_RUPTURE", TarchEntityKind::Other, "test");
+        rupture.start = Some([10.0, 20.0]);
+        rupture.end = Some([10.0, -5.0]);
+        rupture.object_scale = Some(20.0);
+        let rend = renderable(&rupture, 1.0, false);
+        assert_eq!(rend.strokes.len(), 1);
+        assert_eq!(rend.strokes[0].points, vec![[10.0, 20.0], [10.0, -5.0]]);
+        assert!(rend.texts.is_empty());
     }
 
     fn empty_decoded_for_test(dxf_class: &str, kind: TarchEntityKind) -> TarchDecodedEntity {

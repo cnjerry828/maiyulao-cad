@@ -401,10 +401,13 @@ fn is_zero_length_entity(e: &EntityType) -> bool {
 fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
     let doc = &opts.cached.doc;
     let layer_states = opts.cached.layer_states();
-    let ents: Vec<&EntityType> = match resolve_active_layout(doc, opts.layout_arg, layer_states) {
-        Ok((_name, _h, list, _summaries)) => list,
-        Err(_) => doc.entities().collect(),
-    };
+    let (ents, is_paper_space): (Vec<&EntityType>, bool) =
+        match resolve_active_layout(doc, opts.layout_arg, layer_states) {
+            Ok((name, _h, list, _summaries)) => {
+                (list, !name.eq_ignore_ascii_case("Model"))
+            }
+            Err(_) => (doc.entities().collect(), false),
+        };
 
     let decode_ctx = &opts.cached.decode_ctx;
     let mut missing_image_count = 0usize;
@@ -465,7 +468,12 @@ fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
                     .map(|pf| {
                         !pf.is_placeholder && (!pf.polylines.is_empty() || !pf.texts.is_empty())
                     })
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    || crate::fidelity_ext::decoded_custom_has_renderable_graphics(
+                        e,
+                        doc.header.dim_scale,
+                        is_paper_space,
+                    );
                 if !has_gfx {
                     unexploded_proxy_count += 1;
                 }
@@ -478,7 +486,12 @@ fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
                                 !pf.is_placeholder
                                     && (!pf.polylines.is_empty() || !pf.texts.is_empty())
                             })
-                            .unwrap_or(false);
+                            .unwrap_or(false)
+                            || crate::fidelity_ext::decoded_custom_has_renderable_graphics(
+                                e,
+                                doc.header.dim_scale,
+                                is_paper_space,
+                            );
                     if !has_gfx {
                         unexploded_proxy_count += 1;
                     }

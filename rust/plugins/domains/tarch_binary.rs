@@ -742,7 +742,8 @@ fn text_charset_core(value: &str) -> Option<usize> {
 }
 
 pub fn is_text_content(value: &str) -> bool {
-    if value.len() < 2 || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+    let chars = value.chars().count();
+    if chars < 2 || chars > 400 || is_ciphertext(value) || is_guid(value) {
         return false;
     }
     if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") || is_property_name(value) {
@@ -756,7 +757,8 @@ pub fn is_text_content(value: &str) -> bool {
 /// are valid annotation text, even though the same shape before the map would be a
 /// property name.
 fn is_payload_tail_text(value: &str) -> bool {
-    if value.is_empty() || value.len() > 400 || is_ciphertext(value) || is_guid(value) {
+    let chars = value.chars().count();
+    if chars == 0 || chars > 400 || is_ciphertext(value) || is_guid(value) {
         return false;
     }
     if value.starts_with("TDBXDATAMAP") || value.starts_with("T20") {
@@ -3701,5 +3703,22 @@ mod tests {
         // Legitimate 1.41m 45° pipe + 10mm rectilinear stub must NOT be trimmed.
         let diag_with_stub = vec![[0.0, 0.0], [1000.0, 1000.0], [1010.0, 1000.0]];
         assert_eq!(trim_diagonal_outlier_bookends(diag_with_stub.clone()), diag_with_stub);
+    }
+
+    #[test]
+    fn text_content_limit_counts_characters_not_utf8_bytes() {
+        // 131 CJK chars = 393 UTF-8 bytes; 264 CJK chars = 792 bytes. A real
+        // T20 TCH_MTEXT design note (264 chars) must not be rejected because of
+        // its UTF-8 byte length.
+        let note_131 = "说".repeat(131);
+        assert!(is_text_content(&note_131));
+        let note_264 = "说明：图中尺寸以毫米计。".repeat(25);
+        assert!(note_264.chars().count() >= 264);
+        assert!(is_text_content(&note_264));
+        // Over the 400-character limit stays rejected.
+        assert!(!is_text_content(&"说".repeat(401)));
+        // GUID/property names remain filtered.
+        assert!(!is_text_content("{209943AA-4212-4AFA-BB0C-AB88470D5E81}"));
+        assert!(!is_text_content("TDBXDATAMAP_BLOCK_BEGIN_"));
     }
 }

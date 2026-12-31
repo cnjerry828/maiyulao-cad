@@ -1244,6 +1244,45 @@ pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
     extract_proxy_fallback_with_ctx(e, &DocDecodeCtx::default_western())
 }
 
+/// True when the registered custom-entity decoder synthesizes real drawable
+/// geometry for `e` (vector strokes, or positioned text with a finite anchor
+/// and positive model height), even if the DWG itself carries no embedded
+/// proxy graphics.
+///
+/// This calls exactly the same decode + renderable path the renderer uses
+/// (`normalize` / `leaf_visit` / `inspect`), so an object is only treated as
+/// recovered when the engine actually paints something at a verified position.
+/// Placeholder boxes/labels, empty strings and text without a trustworthy
+/// insertion point return `false`.
+pub fn decoded_custom_has_renderable_graphics(
+    e: &EntityType,
+    dim_scale: f64,
+    is_paper_space: bool,
+) -> bool {
+    let Some(dec) = crate::protocol::decode_single_custom_dxf_entity_scaled(e, dim_scale) else {
+        return false;
+    };
+    let rend = dec.renderable(dim_scale, is_paper_space);
+    let has_stroke = rend.strokes.iter().any(|s| {
+        s.points.len() >= 2
+            && s.points
+                .iter()
+                .all(|p| p[0].is_finite() && p[1].is_finite())
+    });
+    if has_stroke {
+        return true;
+    }
+    rend.texts.iter().any(|t| {
+        let txt = t.text.trim();
+        !txt.is_empty()
+            && !txt.starts_with("[PROXY:")
+            && t.anchor[0].is_finite()
+            && t.anchor[1].is_finite()
+            && t.height.is_finite()
+            && t.height > 0.0
+    })
+}
+
 /// Extract geometry, texts, and bounds from `ACAD_PROXY_ENTITY` / `Extended` / `Unknown`
 /// using an explicit `DocDecodeCtx` for codepage-faithful legacy text decoding.
 pub fn extract_proxy_fallback_with_ctx(
