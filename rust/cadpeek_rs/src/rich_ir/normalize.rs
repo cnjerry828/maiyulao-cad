@@ -419,6 +419,9 @@ impl<'a> PreparedLayout<'a> {
         }
 
         let smart_bbox = if need_bbox {
+            if is_ps && !ps_viewports.is_empty() {
+                restrict_paper_boxes_to_viewport_sheet(&ps_viewports, &mut boxes, &mut box_is_text);
+            }
             let mut sb_opt = compute_smart_bbox_unrounded_with_kinds(&boxes, Some(&box_is_text));
             // PaperSpace viewports ARE the drawing sheet — never let the P10..P90 outlier fence
             // discard a renderable VIEWPORT just because a dense title block has more small boxes.
@@ -600,6 +603,42 @@ fn append_ps_viewport_boxes(
             box_is_text.push(false);
         }
     }
+}
+
+/// PaperSpace sheets are defined by their viewports. Stale or exploded layout clutter far
+/// outside the viewport(s) — e.g. a title-block XREF accidentally inserted with a 240x scale
+/// landing ~1e6 units away, or leftover geometry from another sheet — must not inflate the
+/// plotted sheet bounds. Keep only boxes intersecting the viewport union expanded by a
+/// generous margin (75% of the viewport span, at least 20 drawing units).
+fn restrict_paper_boxes_to_viewport_sheet(
+    ps_viewports: &[&acadrust::entities::Viewport],
+    boxes: &mut Vec<(f64, f64, f64, f64)>,
+    box_is_text: &mut Vec<bool>,
+) -> Option<(f64, f64, f64, f64)> {
+    let mut vp_union: Option<(f64, f64, f64, f64)> = None;
+    for vp in ps_viewports {
+        vp_union = Some(union_box_opt(vp_union, viewport_box_2d(vp)));
+    }
+    let (x0, y0, x1, y1) = vp_union?;
+    let span = (x1 - x0).max(y1 - y0);
+    let margin = (span * 0.75).max(20.0);
+    let region = (x0 - margin, y0 - margin, x1 + margin, y1 + margin);
+    let mut kept_boxes = Vec::with_capacity(boxes.len());
+    let mut kept_text = Vec::with_capacity(box_is_text.len());
+    for (i, b) in boxes.iter().enumerate() {
+        let intersects = b.2 >= region.0 && b.0 <= region.2 && b.3 >= region.1 && b.1 <= region.3;
+        if intersects {
+            kept_boxes.push(*b);
+            if let Some(&t) = box_is_text.get(i) {
+                kept_text.push(t);
+            }
+        }
+    }
+    if !kept_boxes.is_empty() {
+        *boxes = kept_boxes;
+        *box_is_text = kept_text;
+    }
+    Some(region)
 }
 
 #[derive(Clone, Copy)]
@@ -1061,7 +1100,12 @@ pub(crate) fn compute_smart_bbox_details_for_inspect<'a>(
         );
     }
 
-    let mut res_opt = compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text));
+    let mut res_opt = if is_ps && !ps_viewports.is_empty() {
+        restrict_paper_boxes_to_viewport_sheet(&ps_viewports, boxes, box_is_text);
+        compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text))
+    } else {
+        compute_smart_bbox_with_stats_and_kinds(boxes, Some(box_is_text))
+    };
     if is_ps {
         for vpe in &ps_viewports {
             let vb = viewport_box_2d(vpe);

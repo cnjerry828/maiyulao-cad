@@ -2275,7 +2275,13 @@ fn mark_outlier_clusters(
         );
         let area_ratio = safe_box_area(union_bb) / main_area;
         let is_remote_inflator = dist > 3.0 * main_diag && area_ratio > 10.0;
-        if is_remote_inflator || is_extreme_island {
+        // A small remote island (stray hatch dot, leftover XREF placeholder text) sitting well
+        // outside the sheet still stretches the extents (e.g. a 420x297 sheet with one 4-unit
+        // hatch 1400 units above). Reject islands under 10% of the main diagonal once they are
+        // more than half a main diagonal away; real sub-sheets are much larger than that.
+        let comp_diag = (c.bb.2 - c.bb.0).hypot(c.bb.3 - c.bb.1);
+        let small_remote_island = comp_diag < 0.1 * main_diag && dist > 0.5 * main_diag;
+        if is_remote_inflator || is_extreme_island || small_remote_island {
             ejected.insert(root);
         }
     }

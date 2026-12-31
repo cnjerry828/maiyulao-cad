@@ -107,6 +107,14 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
         return Some(direct);
     }
     let entries = fs::read_dir(dir).ok()?;
+    // AutoCAD stores the XREF path as typed; designers often leave a stray space before the
+    // extension or at the end of the stem (`TK .dwg` on disk vs `TK.dwg` inside the drawing).
+    // Treat names that only differ by whitespace around the stem/extension as the same file.
+    let trimmed = filename.trim();
+    let (trim_stem, trim_ext) = match trimmed.rsplit_once('.') {
+        Some((s, e)) => (s.trim_end(), e.trim()),
+        None => (trimmed, ""),
+    };
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -116,9 +124,57 @@ fn find_file_in_dir(dir: &Path, filename: &str) -> Option<PathBuf> {
             if name.eq_ignore_ascii_case(filename) {
                 return Some(path);
             }
+            let (stem, ext) = match name.rsplit_once('.') {
+                Some((s, e)) => (s, e),
+                None => (name, ""),
+            };
+            if stem.trim_end().eq_ignore_ascii_case(trim_stem)
+                && ext.trim().eq_ignore_ascii_case(trim_ext)
+            {
+                return Some(path);
+            }
         }
     }
     None
+}
+
+/// Infer the CAD project root for the default (implicit) XREF sandbox.
+///
+/// Real project folders often keep sub-drawings in child directories (e.g.
+/// `project/安全设施/S-56.dwg`) whose XREFs climb back to the project root with `..\TK.dwg`.
+/// Anchoring the default sandbox at the drawing's own directory blocks those legitimate
+/// references. Walk up from `parent_dir` while each directory in the chain directly contains
+/// at least one `.dwg` file (bounded to 4 levels) and root the sandbox at the highest such
+/// directory. A directory without any DWG (including the isolated `../secret` test layouts)
+/// keeps the original `parent_dir` root, so traversal out of a non-project folder stays blocked.
+fn infer_cad_project_root(parent_dir: &Path) -> PathBuf {
+    fn dir_has_dwg(dir: &Path) -> bool {
+        fs::read_dir(dir).ok().is_some_and(|entries| {
+            entries.flatten().any(|e| {
+                let p = e.path();
+                p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("dwg"))
+            })
+        })
+    }
+    let mut root = parent_dir.to_path_buf();
+    if !dir_has_dwg(&root) {
+        return root;
+    }
+    let mut cur = root.clone();
+    for _ in 0..4 {
+        let Some(up) = cur.parent() else {
+            break;
+        };
+        if up.as_os_str().is_empty() || !dir_has_dwg(up) {
+            break;
+        }
+        root = up.to_path_buf();
+        cur = up.to_path_buf();
+    }
+    root
 }
 
 /// Security policy governing External Reference (XREF) filesystem resolution.
@@ -202,7 +258,11 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
     }
     let raw = match cfg.xref_sandbox {
         Some(v) => v,
-        None => return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path)),
+        None => {
+            return XrefSandboxPolicy::StrictDir(infer_cad_project_root(
+                &parent_search_dir(parent_path),
+            ))
+        }
     };
     let trimmed = raw.trim();
     if trimmed.is_empty()
@@ -210,7 +270,9 @@ pub fn current_xref_sandbox_policy(parent_path: &Path) -> XrefSandboxPolicy {
         || trimmed.eq_ignore_ascii_case("same_dir")
         || trimmed.eq_ignore_ascii_case("same_dir_or_subdir")
     {
-        return XrefSandboxPolicy::StrictDir(parent_search_dir(parent_path));
+        return XrefSandboxPolicy::StrictDir(infer_cad_project_root(
+            &parent_search_dir(parent_path),
+        ));
     }
     if trimmed.eq_ignore_ascii_case("allow") || trimmed.eq_ignore_ascii_case("allow_local") {
         return XrefSandboxPolicy::AllowLocal;

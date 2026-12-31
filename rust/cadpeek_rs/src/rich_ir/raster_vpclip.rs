@@ -30,6 +30,14 @@ pub const MAX_RASTER_PIXELS: u64 = 64_000_000;
 
 const MAX_RASTER_DIM: u32 = 65_535;
 
+/// Large engineering drawings (e.g. georeferenced site-plan rasters of 20k x 17k pixels,
+/// ~94 MB JPEG) legitimately exceed the full-decode caps. Such JPEGs are decoded with
+/// zune-jpeg's DCT-scaled path (1/2, 1/4, 1/8) down to a bounded pixel budget instead of
+/// failing to a placeholder. Only JPEG can be scaled during entropy decoding.
+const MAX_RASTER_JPEG_SCALED_INPUT_BYTES: u64 = 256 * 1024 * 1024;
+/// Pixel budget for a reduced-IDCT JPEG decode (3k x 2k is ample for any plotted sheet).
+const MAX_RASTER_SCALED_DECODE_PIXELS: u64 = 16_000_000;
+
 #[derive(Debug, Clone)]
 pub struct DecodedRasterImage {
     pub width: u32,
@@ -199,7 +207,7 @@ pub(crate) fn raster_quad_spec_at(
 
     let pw = w_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
     let ph = h_f.round().clamp(1.0, MAX_RASTER_DIM as f64) as u32;
-    if (pw as u64).saturating_mul(ph as u64) > MAX_RASTER_PIXELS {
+    if (pw as u64).saturating_mul(ph as u64) > MAX_RASTER_PIXELS && !looks_like_jpeg_file(&resolved_path) {
         return None;
     }
 
@@ -311,25 +319,48 @@ pub fn decode_raster_image_safe(path: &Path) -> Result<DecodedRasterImage, Strin
         return Err(format!("raster image file is empty: {}", path.display()));
     }
     if meta.len() > MAX_RASTER_FILE_BYTES {
-        return Err(format!(
-            "raster image {} exceeds MAX_RASTER_FILE_BYTES ({} > {})",
-            path.display(),
-            meta.len(),
+        // Large JPEGs may still be decoded with reduced IDCT (scaled) output.
+        let mut magic = [0u8; 2];
+        let mut probe = File::open(path)
+            .map_err(|e| format!("failed to open raster image {}: {e}", path.display()))?;
+        let n = probe.read(&mut magic).unwrap_or(0);
+        let is_jpeg = n >= 2 && magic[0] == 0xFF && magic[1] == 0xD8;
+        let size_cap = if is_jpeg {
+            MAX_RASTER_JPEG_SCALED_INPUT_BYTES
+        } else {
             MAX_RASTER_FILE_BYTES
-        ));
+        };
+        if meta.len() > size_cap {
+            return Err(format!(
+                "raster image {} exceeds MAX_RASTER_FILE_BYTES ({} > {})",
+                path.display(),
+                meta.len(),
+                size_cap
+            ));
+        }
     }
 
     let file = File::open(path)
         .map_err(|e| format!("failed to open raster image {}: {e}", path.display()))?;
-    let cap_hint = meta.len().min(MAX_RASTER_FILE_BYTES) as usize;
+    let is_jpeg_magic = {
+        // Re-open check is cheap; read the first two bytes via a separate handle.
+        let mut m = [0u8; 2];
+        File::open(path).ok().and_then(|mut f| f.read(&mut m).ok()).map_or(false, |n| n >= 2 && m[0] == 0xFF && m[1] == 0xD8)
+    };
+    let read_cap = if is_jpeg_magic {
+        MAX_RASTER_JPEG_SCALED_INPUT_BYTES
+    } else {
+        MAX_RASTER_FILE_BYTES
+    };
+    let cap_hint = meta.len().min(read_cap) as usize;
     let _input = crate::memory_budget::reserve("raster input", cap_hint)?;
     let mut bytes = Vec::new();
     bytes.try_reserve_exact(cap_hint).map_err(|e| format!("ResourceLimitExceeded: raster input: {e}"))?;
-    file.take(MAX_RASTER_FILE_BYTES.saturating_add(1))
+    file.take(read_cap.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("failed to read raster image {}: {e}", path.display()))?;
 
-    if (bytes.len() as u64) > MAX_RASTER_FILE_BYTES {
+    if (bytes.len() as u64) > read_cap {
         return Err(format!(
             "raster image {} exceeded MAX_RASTER_FILE_BYTES during read",
             path.display()
@@ -355,6 +386,90 @@ pub(crate) fn premultiply_rgba(pixels: &mut [u8]) {
     }
 }
 
+/// True when the file is a JPEG (by extension or SOI magic), i.e. eligible for the
+/// reduced-IDCT scaled decode path instead of being rejected by the full-size pixel cap.
+fn looks_like_jpeg_file(path: &Path) -> bool {
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("jpg") || ext.eq_ignore_ascii_case("jpeg"))
+    {
+        return true;
+    }
+    File::open(path)
+        .ok()
+        .and_then(|mut f| {
+            let mut m = [0u8; 2];
+            f.read(&mut m).ok().map(|n| n >= 2 && m[0] == 0xFF && m[1] == 0xD8)
+        })
+        .unwrap_or(false)
+}
+
+/// Decode a JPEG whose full-size pixels exceed the in-memory cap using zune-jpeg's
+/// reduced-IDCT output (`n/8` scale). Returns un-premultiplied RGBA8 (alpha 255) when a
+/// reduced scale fits the budget, or `None` when even 1/8 scale is still too large.
+fn decode_jpeg_scaled_rgba(
+    bytes: &[u8],
+    source_label: &Path,
+) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    use zune_core::bytestream::ZCursor;
+    use zune_core::colorspace::ColorSpace;
+    use zune_core::options::DecoderOptions;
+    use zune_jpeg::{JpegDecoder, JpegScale};
+
+    let options = DecoderOptions::default()
+        .set_strict_mode(false)
+        .set_max_width(usize::MAX)
+        .set_max_height(usize::MAX)
+        .jpeg_set_out_colorspace(ColorSpace::RGB);
+    let mut decoder = JpegDecoder::new_with_options(ZCursor::new(bytes), options);
+    decoder
+        .decode_headers()
+        .map_err(|e| format!("failed to read JPEG headers for {}: {e}", source_label.display()))?;
+
+    // Prefer the largest reduced scale that fits the pixel budget.
+    let candidates = [
+        JpegScale::Half,
+        JpegScale::Quarter,
+        JpegScale::ThreeEighths,
+        JpegScale::Eighth,
+    ];
+    let mut chosen: Option<(JpegScale, usize, usize, u64)> = None;
+    for scale in candidates {
+        let Some((w, h)) = decoder.scaled_dimensions(scale) else {
+            continue;
+        };
+        let px = (w as u64).saturating_mul(h as u64);
+        if w == 0 || h == 0 || px > MAX_RASTER_SCALED_DECODE_PIXELS {
+            continue;
+        }
+        chosen = Some((scale, w, h, px));
+        break;
+    }
+    let Some((scale, w, h, px)) = chosen else {
+        return Ok(None);
+    };
+    if px > MAX_RASTER_PIXELS {
+        return Ok(None);
+    }
+    let Some(out_len) = decoder.scaled_output_buffer_size(scale) else {
+        return Ok(None);
+    };
+    if out_len < w.saturating_mul(h).saturating_mul(3) {
+        return Ok(None);
+    }
+    let _pixels = crate::memory_budget::reserve("raster decode", (px as usize).saturating_mul(20))?;
+    let mut rgb = vec![0u8; out_len];
+    decoder
+        .decode_scaled_into(scale, &mut rgb)
+        .map_err(|e| format!("failed to decode scaled JPEG {}: {e}", source_label.display()))?;
+    let mut rgba = Vec::with_capacity(w.saturating_mul(h).saturating_mul(4));
+    for chunk in rgb[..w * h * 3].chunks_exact(3) {
+        rgba.extend_from_slice(&[chunk[0], chunk[1], chunk[2], 255]);
+    }
+    Ok(Some((w as u32, h as u32, rgba)))
+}
+
 /// Safely decode in-memory raster image bytes (PNG/JPEG/BMP/TIFF/WebP, or headerless Windows DIB)
 /// into premultiplied RGBA8 (top-down row-major).
 pub fn decode_raster_image_from_bytes(
@@ -365,12 +480,18 @@ pub fn decode_raster_image_from_bytes(
     if raw_bytes.is_empty() {
         return Err(format!("raster image bytes empty for {}", source_label.display()));
     }
-    if (raw_bytes.len() as u64) > MAX_RASTER_FILE_BYTES {
+    let is_jpeg_magic = raw_bytes.len() >= 2 && raw_bytes[0] == 0xFF && raw_bytes[1] == 0xD8;
+    let input_cap = if is_jpeg_magic {
+        MAX_RASTER_JPEG_SCALED_INPUT_BYTES
+    } else {
+        MAX_RASTER_FILE_BYTES
+    };
+    if (raw_bytes.len() as u64) > input_cap {
         return Err(format!(
             "raster image {} exceeds MAX_RASTER_FILE_BYTES ({} > {})",
             source_label.display(),
             raw_bytes.len(),
-            MAX_RASTER_FILE_BYTES
+            input_cap
         ));
     }
 
@@ -451,6 +572,22 @@ pub fn decode_raster_image_from_bytes(
     let (w, h) = dim_reader
         .into_dimensions()
         .map_err(|e| format!("failed to read dimensions for {}: {e}", source_label.display()))?;
+    let over_budget = (bytes.len() as u64) > MAX_RASTER_FILE_BYTES
+        || w > MAX_RASTER_DIM
+        || h > MAX_RASTER_DIM
+        || (w as u64).saturating_mul(h as u64) > MAX_RASTER_PIXELS;
+    if over_budget && format == ImageFormat::Jpeg {
+        if let Some((sw, sh, rgba)) = decode_jpeg_scaled_rgba(bytes, &source_label)? {
+            return Ok(DecodedRasterImage {
+                width: sw,
+                height: sh,
+                rgba_premul: rgba,
+                // Scaled pixels no longer match the original DCT stream dimensions.
+                raw_jpeg: None,
+                source_path: source_label,
+            });
+        }
+    }
     let total_pixels = (w as u64).saturating_mul(h as u64);
     if w == 0 || h == 0 || total_pixels > MAX_RASTER_PIXELS {
         return Err(format!(
