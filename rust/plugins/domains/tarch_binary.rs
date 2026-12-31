@@ -717,6 +717,19 @@ fn text_charset_core(value: &str) -> Option<usize> {
                     | 0xb0
                     | 0xd7
                     | 0xb1
+                    // Engineering annotation symbols used by Tianzheng T7.0
+                    // composing/leader text (inequalities, diameter, degree,
+                    // square metre, division, not-equal, minus sign).
+                    | 0x2264
+                    | 0x2265
+                    | 0x2260
+                    | 0x00d8
+                    | 0x00f7
+                    | 0x03a6
+                    | 0x03c6
+                    | 0x2103
+                    | 0x33a1
+                    | 0x2212
             );
         if !allowed {
             return None;
@@ -2045,6 +2058,111 @@ pub fn extract_dimension2_run_stream(data: &[u8], stream_start_bit: i64) -> Resu
     })
 }
 
+/// Tianzheng T7.0 (`AC1032`) dimension variant observed in native TZArch V7.0
+/// drawings. Unlike the earlier stream generation, a horizontal dimension
+/// stores its direction as a raw `BitDouble` carrying floating-point residue
+/// around zero (e.g. 1.5e-12, rejected by the earlier raw-floor direction
+/// guard), and the segment count is a compressed `BitLong` (`01` selector +
+/// 8-bit count) followed by `count` raw `BitDouble` segments. All other fields
+/// keep the same `[x, y, z=0, direction, offset, count, segments]` order, so the
+/// run is self-delimiting under the same strict readers.
+pub fn extract_dimension2_run_t7(
+    data: &[u8],
+    stream_start_bit: i64,
+) -> Result<TchDimension2StreamRun, Dimension2StreamFailure> {
+    let mut spans: Vec<TchDimension2StreamRun> = Vec::new();
+    for anchor_bit in 0..stream_start_bit.max(0) {
+        let mut reader = TchBitReader::new(data, anchor_bit);
+        let (Some((x, xs)), Some((y, ys)), Some((_, zs))) = (
+            reader.read_bit_double_strict(),
+            reader.read_bit_double_strict(),
+            reader.read_bit_double_strict(),
+        ) else {
+            continue;
+        };
+        if dimension2_stream_coord((x, xs)).is_none()
+            || dimension2_stream_coord((y, ys)).is_none()
+            || zs != 2
+        {
+            continue;
+        }
+        let (Some((mut direction, ds)), Some((offset, _))) = (
+            reader.read_bit_double_strict(),
+            reader.read_bit_double_strict(),
+        ) else {
+            continue;
+        };
+        let direction_ok = match ds {
+            0 => {
+                if direction.abs() < DIMENSION2_RAW_MIN_ABS {
+                    // T7.0 horizontal dimension: raw direction carries floating-point
+                    // residue around zero; normalize to exact 0.0 (horizontal).
+                    direction = 0.0;
+                    true
+                } else {
+                    (DIMENSION2_RAW_MIN_ABS..=4.0 * std::f64::consts::TAU)
+                        .contains(&direction.abs())
+                }
+            }
+            1 | 2 => true,
+            _ => false,
+        };
+        if !direction_ok || !offset.is_finite() || offset.abs() >= DIMENSION2_COORD_MAX_ABS {
+            continue;
+        }
+        // Compressed BitLong: selector `01` followed by an 8-bit count.
+        if peek_bits(data, reader.position, 2) != Some(1) {
+            continue;
+        }
+        let count = peek_bits(data, reader.position + 2, 8).unwrap_or(0) as usize;
+        if !(1..=DIMENSION2_MAX_SEGMENTS).contains(&count) {
+            continue;
+        }
+        reader.position += 10;
+        let mut segments = Vec::with_capacity(count);
+        let mut ok = true;
+        for _ in 0..count {
+            let Some((seg, sel)) = reader.read_bit_double_strict() else {
+                ok = false;
+                break;
+            };
+            if sel != 0
+                || !seg.is_finite()
+                || !(DIMENSION2_RAW_MIN_ABS..DIMENSION2_SEGMENT_MAX).contains(&seg)
+            {
+                ok = false;
+                break;
+            }
+            segments.push(seg);
+        }
+        if !ok || reader.position > stream_start_bit {
+            continue;
+        }
+        let scale = resolve_dimension2_object_scale(data, anchor_bit);
+        spans.push(TchDimension2StreamRun {
+            anchor_bit,
+            end_bit: reader.position,
+            anchor: [x, y],
+            direction,
+            dimline_offset_paper: offset,
+            segments,
+            object_scale: scale.map(|(v, _)| v),
+            object_scale_source: scale.map(|(_, s)| s),
+        });
+    }
+    spans.sort_by_key(|s| (s.segments.len(), s.end_bit));
+    match spans.pop() {
+        Some(best)
+            if !spans
+                .iter()
+                .any(|s| s.segments.len() == best.segments.len() && s.end_bit == best.end_bit) =>
+        {
+            Ok(best)
+        }
+        _ => Err(Dimension2StreamFailure::NotFound),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3040,6 +3158,38 @@ mod tests {
         }
         assert_eq!(runs[0].direction, 0.0);
         assert_eq!(runs[0].segments, vec![1200.0, 2400.0, 3600.0]);
+    }
+
+    #[test]
+    fn test_dimension2_stream_t7_raw_near_zero_direction() {
+        // TZArch V7.0 horizontal chain: direction is a raw double carrying
+        // floating-point residue around zero, and the segment count is a
+        // compressed BitLong. The earlier strict gate rejects it; the T7
+        // fallback normalizes the residue to exact 0.0 and reads the chain.
+        let mut w = BitWriter::new();
+        for _ in 0..263 {
+            w.bit(false);
+        }
+        w.bit_double_raw(429847.09233744635);
+        w.bit_double_raw(198343.54028467505);
+        w.bit_double_zero();
+        w.bit_double_raw(1.5522909482759894e-12);
+        w.bit_double_raw(10.0);
+        w.bit_long8(4);
+        for _ in 0..4 {
+            w.bit_double_raw(300.0);
+        }
+        let stream_start_bit = append_dimension2_stream_tail(&mut w);
+        let data = w.bytes;
+        assert!(extract_dimension2_run_stream(&data, stream_start_bit).is_err());
+        let run = extract_dimension2_run_t7(&data, stream_start_bit).expect("T7 run must decode");
+        assert_eq!(run.anchor_bit, 263);
+        assert_eq!(run.direction, 0.0);
+        assert!((run.anchor[0] - 429847.09233744635).abs() < 1e-6);
+        assert!((run.anchor[1] - 198343.54028467505).abs() < 1e-6);
+        assert!((run.dimline_offset_paper - 10.0).abs() < 1e-6);
+        assert_eq!(run.segments.len(), 4);
+        assert!(run.segments.iter().all(|s| (s - 300.0).abs() < 1e-5));
     }
 
     #[test]

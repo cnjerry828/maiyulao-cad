@@ -170,6 +170,7 @@ pub fn classify_tarch_class(name: &str) -> Option<TarchEntityKind> {
         || up.contains("DRAWINGINDEX")
         || up.contains("INDEXPOINTER")
         || up.contains("ARROW")
+        || up.contains("SYMB")
     {
         Some(TarchEntityKind::Symbol)
     } else {
@@ -206,9 +207,23 @@ pub fn is_tarch_class_name(name: &str) -> bool {
     cad_enablers::is_tarch_class_name(name)
 }
 
+/// R2 keeps rejected objects separate from decoded records. The two lists
+/// partition the input, even for repeated handles or missing proxy graphics.
+#[derive(Debug, Clone, Serialize)]
+pub struct TarchUndecoded {
+    pub handle: String,
+    pub dxf_class: String,
+    pub layer: String,
+    pub reason: &'static str,
+    pub dwg_bytes: Option<usize>,
+    pub dxf_code_count: usize,
+    pub has_proxy_graphics: bool,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct TarchDecodeReport {
     pub total_tarch_entities: usize,
+    pub undecoded: Vec<TarchUndecoded>,
     pub proxy_graphics_missing: usize,
     pub decoded_count: usize,
     pub walls: usize,
@@ -742,6 +757,7 @@ pub fn decode_binary_tarch_entity_scaled(
     )?;
     decoded.handle = format!("{:X}", u.common.handle.value());
     decoded.layer = u.common.layer.clone();
+    enrich_annotation_label(&mut decoded);
     Some(decoded)
 }
 
@@ -771,7 +787,9 @@ fn dimension2_stream_entity(
         text_items: payload.text_items.clone(),
         ..empty_tarch_entity(dxf_name, kind, "tch_binary_stream_dimension2")
     };
-    match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit) {
+    match crate::domains::tarch_binary::extract_dimension2_run_stream(raw, stream_start_bit)
+        .or_else(|_| crate::domains::tarch_binary::extract_dimension2_run_t7(raw, stream_start_bit))
+    {
         Ok(run) => {
             entity.start = Some(run.anchor);
             entity.center = Some(run.anchor);
@@ -1161,6 +1179,19 @@ fn extract_pipe_outer_and_thick(raw: &[u8], stream_start: Option<i64>) -> Option
     }
 }
 
+/// Datamap GUID carried in the trailing string stream of every TZArch V7.0
+/// (`AC1032`) annotator object whose readable payload lives in compressed
+/// binary fields instead of ordinary lexical properties. Gating the relaxed T7
+/// guards on this marker keeps the strict pre-T7 decoding paths (including
+/// their outlier-rejection tests) completely untouched.
+fn has_t7_datamap_guid(payload: &crate::domains::tarch_binary::TchBinaryPayload) -> bool {
+    const GUID: &str = "{209943AA-4212-4AFA-BB0C-AB88470D5E81}";
+    payload
+        .stream
+        .as_ref()
+        .is_some_and(|st| st.entries.iter().any(|e| e.text == GUID))
+}
+
 fn decode_binary_tarch_fields_with_stream(
     dxf_name: &str,
     raw: &[u8],
@@ -1188,16 +1219,78 @@ fn decode_binary_tarch_fields_with_stream(
             return Some(dim2);
         }
     }
-    if payload.stream.is_none() || (payload.text_items.is_empty() && payload.properties.is_empty())
+    // Tianzheng T7.0 (T20) annotator classes store only the datamap+GUID marker
+    // records in their trailing string stream; their readable payload (composing
+    // specification, leader callout) and/or geometry are carried in the compressed
+    // binary fields. They must still be decoded when the lexical property/text
+    // filter returns no keys, otherwise valid objects would be reported as
+    // `binary_no_semantic_record`.
+    let upper = dxf_name.to_ascii_uppercase();
+    let geometry_only_class = has_t7_datamap_guid(&payload)
+        && matches!(
+            upper.as_str(),
+            "TCH_COORD" | "TCH_RUPTURE" | "TCH_PATH_ARRAY" | "TCH_COMPOSING" | "TCH_MULTILEADER"
+        );
+    if payload.stream.is_none()
+        || (!geometry_only_class
+            && payload.text_items.is_empty()
+            && payload.properties.is_empty())
     {
         return None;
     }
     let points = binary_points(&payload, stream_start, kind);
     let anchor = decode_binary_anchor_and_height(&ctx, &points, entity_mode, dim_scale);
+    // T7.0 geometry-only classes carry their polyline in compressed point triples
+    // rather than lexical properties. A raw bit-aligned scan can also lock onto
+    // isolated format/header doubles at million-scale coordinates, so keep only
+    // the coherent cluster near the decoded anchor (or the densest point cluster
+    // when no anchor was resolved). Never synthesize center from a stray vertex.
+    let compressed_run = || -> (Vec<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>, Option<[f64; 2]>) {
+        let verts: Vec<[f64; 2]> = points.iter().map(|p| [p.x, p.y]).collect();
+        let reference = anchor.first.or_else(|| {
+            verts
+                .iter()
+                .enumerate()
+                .max_by_key(|(i, p)| {
+                    verts
+                        .iter()
+                        .enumerate()
+                        .filter(|(j, q)| i != j && (q[0] - p[0]).abs() <= 1.0e4 && (q[1] - p[1]).abs() <= 1.0e4)
+                        .count()
+                })
+                .map(|(_, p)| *p)
+        });
+        let limit = anchor
+            .height
+            .map(|h| (h * 100.0).max(1000.0))
+            .unwrap_or(1.0e4);
+        let cleaned: Vec<[f64; 2]> = match reference {
+            Some(r) => verts
+                .into_iter()
+                .filter(|p| (p[0] - r[0]).abs() <= limit && (p[1] - r[1]).abs() <= limit)
+                .collect(),
+            None => verts,
+        };
+        if cleaned.is_empty() {
+            return (Vec::new(), None, None, anchor.first);
+        }
+        let s = cleaned.first().copied();
+        let e = cleaned.last().copied();
+        (cleaned, s, e, anchor.first.or(s))
+    };
     let (polyline, start, end, center) = match kind {
         TarchEntityKind::Pipe => decode_binary_pipe_polyline(&ctx, anchor.first),
-        _ if dxf_name.eq_ignore_ascii_case("TCH_MULTILEADER") => {
-            decode_binary_multileader_polyline(&ctx, anchor.first, anchor.height)
+        _ if geometry_only_class && (upper == "TCH_COMPOSING" || upper == "TCH_PATH_ARRAY") => {
+            compressed_run()
+        }
+        _ if upper == "TCH_MULTILEADER" => {
+            let (verts, s, e, c) =
+                decode_binary_multileader_polyline(&ctx, anchor.first, anchor.height);
+            if verts.is_empty() && geometry_only_class {
+                compressed_run()
+            } else {
+                (verts, s, e, c)
+            }
         }
         TarchEntityKind::Column => {
             if let Some(outline) = crate::domains::tarch_binary::scan_outline_polygon(raw) {
@@ -1228,13 +1321,26 @@ fn decode_binary_tarch_fields_with_stream(
             properties.insert("PIPE_THICK".to_string(), Some(trim_float(thick)));
         }
     }
+    let label = if anchor.label.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        anchor.label
+    } else if geometry_only_class {
+        payload
+            .text_items
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .max_by_key(|s| s.chars().count())
+            .map(|s| s.replace("\r\n", " ").replace('\n', " ").replace('\r', " "))
+    } else {
+        anchor.label
+    };
     Some(TarchDecodedEntity {
         experimental_heuristic: anchor.first.is_some(),
         start,
         end,
         center,
         height: anchor.height,
-        label: anchor.label,
+        label,
         properties,
         text_items: payload.text_items,
         points: polyline,
@@ -1250,6 +1356,7 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
     let unit_scale = mm_to_doc_scale(doc);
     let dim_scale = doc.header.dim_scale;
     let mut entities: Vec<TarchDecodedEntity> = Vec::new();
+    let mut undecoded = Vec::new();
     let mut total_tarch_entities = 0usize;
     let mut proxy_graphics_missing = 0usize;
     let (mut walls, mut openings, mut columns, mut axes, mut elevations, mut others) =
@@ -1287,6 +1394,25 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                 }
                 if let Some(dec) = decode_binary_tarch_entity_scaled(ent, dim_scale) {
                     entities.push(dec);
+                } else {
+                    let dwg_bytes = u.raw_dwg_data.as_ref().map(|raw| raw.len());
+                    let dxf_code_count = u.raw_dxf_codes.as_ref().map_or(0, |codes| codes.len());
+                    let reason = if dwg_bytes.unwrap_or(0) > 0 {
+                        "binary_no_semantic_record"
+                    } else if dxf_code_count != 0 {
+                        "dxf_no_semantic_record"
+                    } else {
+                        "no_payload"
+                    };
+                    undecoded.push(TarchUndecoded {
+                        handle: format!("{:X}", ent.common().handle.value()),
+                        layer: ent.common().layer.clone(),
+                        dxf_class: u.dxf_name.clone(),
+                        reason,
+                        dwg_bytes,
+                        dxf_code_count,
+                        has_proxy_graphics: false,
+                    });
                 }
             }
             EntityType::Extended(ext) => {
@@ -1359,16 +1485,34 @@ pub fn decode_tarch_entities(doc: &CadDocument) -> TarchDecodeReport {
                         label: clean_label,
                         ..empty_tarch_entity(class_name, kind, "dwg_proxy_text_payload")
                     });
+                } else {
+                    undecoded.push(TarchUndecoded {
+                        handle,
+                        layer,
+                        dxf_class: class_name.to_string(),
+                        reason: if text_bytes.is_empty() {
+                            "proxy_no_text_payload"
+                        } else {
+                            "proxy_no_usable_text"
+                        },
+                        dwg_bytes: None,
+                        dxf_code_count: p.dxf_data.len(),
+                        has_proxy_graphics: has_gfx,
+                    });
                 }
-                let _ = &p.payload;
             }
             _ => {}
         }
     }
 
+    for ent in &mut entities {
+        enrich_annotation_label(ent);
+    }
     let decoded_count = entities.len();
+    debug_assert_eq!(total_tarch_entities, decoded_count + undecoded.len());
     TarchDecodeReport {
         total_tarch_entities,
+        undecoded,
         proxy_graphics_missing,
         decoded_count,
         walls,
@@ -2046,6 +2190,57 @@ fn push_symbol_strokes(
     false
 }
 
+/// Keep genuine axis/origin points. Misaligned text fields may yield *normal*
+/// IEEE-754 values such as 1e-185; checking is_normal() alone misses these.
+fn valid_annotation_point(p: [f64; 2]) -> bool {
+    p.into_iter().all(|v| v == 0.0 || (1e-100..1e12).contains(&v.abs()))
+}
+
+/// R2: prefer the upstream decoder's labels. Synthesize a display label only
+/// from coherent items or an entire numeric chain; never backfill coordinates.
+fn enrich_annotation_label(e: &mut TarchDecodedEntity) {
+    for pt in [&mut e.start, &mut e.end, &mut e.center] {
+        if pt.is_some_and(|p| !valid_annotation_point(p)) {
+            *pt = None;
+        }
+    }
+    if e.label.as_deref().is_some_and(|s| !s.trim().is_empty()) {
+        return;
+    }
+    let cls = e.dxf_class.to_ascii_uppercase();
+    if !matches!(e.kind, TarchEntityKind::Symbol | TarchEntityKind::Dimension)
+        && !cls.starts_with("TCH_")
+    {
+        return;
+    }
+    let items: Vec<String> = e
+        .text_items
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 120
+                && !s.chars().any(|c| c.is_control() || c == '\u{FFFD}')
+        })
+        .map(str::to_string)
+        .collect();
+    let has_chain = e.dimension_chain().is_some();
+    if !items.is_empty() && (!has_chain || items.len() == e.measurements.len()) {
+        e.label = Some(items.join(" "));
+        return;
+    }
+    if has_chain && e.measurements.iter().all(|v| v.is_finite() && v.abs() < 1e9) {
+        let vals: Vec<String> = e
+            .measurements
+            .iter()
+            .map(|v| crate::protocol::format_dimension_label(*v))
+            .collect();
+        if !vals.is_empty() {
+            e.label = Some(vals.join("+"));
+        }
+    }
+}
+
 fn push_label_texts(
     e: &TarchDecodedEntity,
     cls: &str,
@@ -2317,6 +2512,7 @@ fn decode_tarch_raw_view(
         None
     };
     let mut decoded = decoded.or_else(|| decode_raw_view_binary(raw, dim_scale))?;
+    enrich_annotation_label(&mut decoded);
     if decoded.handle.is_empty() {
         decoded.handle = format!("{:X}", raw.handle);
     }
@@ -3357,6 +3553,47 @@ mod renderable_tests {
     }
 
     #[test]
+    fn r2_preserves_label_and_origin_but_not_bad_anchors() {
+        let mut e = sample_entity("TCH_TEXT", TarchEntityKind::Text);
+        e.label = Some("总平面图".to_string());
+        e.start = Some([0.0, -0.0]);
+        e.center = Some([1e-185, 2.0]);
+        e.end = Some([1e299, 0.0]);
+        enrich_annotation_label(&mut e);
+        assert_eq!(e.label.as_deref(), Some("总平面图"));
+        assert_eq!(e.start, Some([0.0, 0.0]));
+        assert_eq!(e.center, None);
+        assert_eq!(e.end, None);
+        assert!(!valid_annotation_point([f64::NAN, 1.0]));
+        assert!(!valid_annotation_point([1.0, f64::INFINITY]));
+        assert!(valid_annotation_point([-1e-100, 3_328_965.0]));
+    }
+
+    #[test]
+    fn r2_missing_payload_is_traced_not_decoded() {
+        let mut doc = CadDocument::new();
+        let mut u = acadrust::entities::UnknownEntity::new("TCH_MTEXT");
+        u.common.layer = "PUB_TEXT".to_string();
+        doc.add_entity(EntityType::Unknown(u)).unwrap();
+        let report = decode_tarch_entities(&doc);
+        assert_eq!(report.total_tarch_entities, 1);
+        assert_eq!(report.decoded_count, 0);
+        assert_eq!(report.undecoded.len(), 1);
+        assert_eq!(report.undecoded[0].reason, "no_payload");
+        assert_eq!(report.undecoded[0].layer, "PUB_TEXT");
+    }
+
+    #[test]
+    fn r2_symbol_enrichment_is_idempotent() {
+        assert_eq!(classify_tarch_class("TCH_SYMB_SECTION"), Some(TarchEntityKind::Symbol));
+        let mut e = sample_entity("TCH_SYMB_SECTION", TarchEntityKind::Symbol);
+        e.text_items = vec![" 1 ".into(), "LT-02".into()];
+        enrich_annotation_label(&mut e);
+        enrich_annotation_label(&mut e);
+        assert_eq!(e.label.as_deref(), Some("1 LT-02"));
+    }
+
+    #[test]
     fn axis_label_emits_bubble_never_long_ray() {
         let mut e = sample_entity("TCH_AXIS_LABEL", TarchEntityKind::Axis);
         e.start = Some([0.0, 0.0]);
@@ -3588,6 +3825,7 @@ mod renderable_tests {
 
         // Verify synthesize_tarch_primitives converts all 6 into SceneIR primitives.
         let report = TarchDecodeReport {
+            undecoded: Vec::new(),
             total_tarch_entities: 6,
             proxy_graphics_missing: 6,
             decoded_count: 6,
