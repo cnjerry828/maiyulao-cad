@@ -241,6 +241,8 @@ pub struct InspectBody<'a> {
     pub title_block: Option<&'a TitleBlockInfo>,
     pub xrefs: &'a [String],
     pub has_3d: &'a BTreeMap<String, usize>,
+    #[serde(skip_serializing_if = "crate::proxy_coverage::ProxyCoverage::is_empty")]
+    pub proxy_coverage: crate::proxy_coverage::ProxyCoverage,
     pub needs_oda_fallback: bool,
     pub oda_fallback_reason: Option<&'a str>,
     pub degraded: bool,
@@ -377,6 +379,7 @@ impl<'a> InspectBody<'a> {
             title_block: res.title_block.as_ref(),
             xrefs: res.xrefs.as_slice(),
             has_3d: &res.has_3d,
+            proxy_coverage: res.proxy_coverage,
             needs_oda_fallback: res.needs_oda_fallback,
             oda_fallback_reason: res.oda_fallback_reason.as_deref(),
             degraded,

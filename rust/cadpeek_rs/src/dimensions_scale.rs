@@ -1108,6 +1108,8 @@ pub struct InspectOutput {
     pub xrefs: Vec<String>,
     pub has_3d: BTreeMap<String, usize>,
     /// Deprecated compatibility field (kept for v10->v11 window); prefer `degraded` + `degraded_reasons`.
+    #[serde(skip_serializing_if = "crate::proxy_coverage::ProxyCoverage::is_empty")]
+    pub proxy_coverage: crate::proxy_coverage::ProxyCoverage,
     pub needs_oda_fallback: bool,
     /// Deprecated compatibility field (kept for v10->v11 window); prefer `degraded_reasons`.
     pub oda_fallback_reason: Option<String>,

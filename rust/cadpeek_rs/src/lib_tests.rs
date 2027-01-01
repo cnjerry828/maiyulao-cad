@@ -492,6 +492,7 @@ fn test_search_inspect_output_returns_all_table_rows_and_handles() {
         title_block: None,
         xrefs: Vec::new(),
         has_3d: BTreeMap::new(),
+        proxy_coverage: Default::default(),
         needs_oda_fallback: false,
         oda_fallback_reason: None,
         degraded: false,

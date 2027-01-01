@@ -4151,6 +4151,7 @@ mod tests {
             title_block: None,
             xrefs: Vec::new(),
             has_3d: std::collections::BTreeMap::new(),
+            proxy_coverage: Default::default(),
             needs_oda_fallback: false,
             oda_fallback_reason: None,
             degraded: false,

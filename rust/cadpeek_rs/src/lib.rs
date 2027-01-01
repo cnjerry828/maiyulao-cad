@@ -45,6 +45,7 @@ pub use writeback::spec_audit::{
     audit_dxf_spec, audit_dxf_spec_path, SpecAuditReport, SpecFinding, SpecSeverity,
 };
 pub mod health_annotate;
+pub mod proxy_coverage;
 pub use cad_json_projection as json_projection;
 pub use cad_render_assets::lazy_font;
 pub mod mcp_stdio;

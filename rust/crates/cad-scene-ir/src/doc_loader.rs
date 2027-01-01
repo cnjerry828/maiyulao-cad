@@ -311,7 +311,7 @@ fn scan_header_markers_via_hook(buf: &[u8]) -> Vec<String> {
 }
 
 #[inline]
-fn is_proprietary_class_name_via_hook(name: &str) -> bool {
+pub fn is_proprietary_class_name_via_hook(name: &str) -> bool {
     if cad_kernel::domain_lexicons_disabled() {
         return false;
     }

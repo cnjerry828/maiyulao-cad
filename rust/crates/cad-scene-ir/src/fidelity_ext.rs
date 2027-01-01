@@ -1250,10 +1250,8 @@ pub fn extract_proxy_fallback(e: &EntityType) -> Option<ProxyFallback> {
 /// proxy graphics.
 ///
 /// This calls exactly the same decode + renderable path the renderer uses
-/// (`normalize` / `leaf_visit` / `inspect`), so an object is only treated as
-/// recovered when the engine actually paints something at a verified position.
-/// Placeholder boxes/labels, empty strings and text without a trustworthy
-/// insertion point return `false`.
+/// (`normalize` / `leaf_visit` / `inspect`). Drawable does not imply that the
+/// source stored a backup or that a heuristic placement is verified.
 pub fn decoded_custom_has_renderable_graphics(
     e: &EntityType,
     dim_scale: f64,
@@ -1263,24 +1261,20 @@ pub fn decoded_custom_has_renderable_graphics(
         return false;
     };
     let rend = dec.renderable(dim_scale, is_paper_space);
-    let has_stroke = rend.strokes.iter().any(|s| {
-        s.points.len() >= 2
-            && s.points
-                .iter()
-                .all(|p| p[0].is_finite() && p[1].is_finite())
-    });
-    if has_stroke {
-        return true;
-    }
-    rend.texts.iter().any(|t| {
-        let txt = t.text.trim();
-        !txt.is_empty()
-            && !txt.starts_with("[PROXY:")
-            && t.anchor[0].is_finite()
-            && t.anchor[1].is_finite()
-            && t.height.is_finite()
-            && t.height > 0.0
-    })
+    rend.strokes.iter().any(valid_custom_stroke) || rend.texts.iter().any(valid_custom_text)
+}
+
+/// A marker, single point or collapsed path is not a drawable stroke.
+pub fn valid_custom_stroke(s: &crate::protocol::CustomStroke) -> bool {
+    s.points.iter().flatten().all(|v| v.is_finite())
+        && s.points.windows(2).any(|pair| pair[0] != pair[1])
+}
+
+pub fn valid_custom_text(t: &crate::protocol::CustomTextSpan) -> bool {
+    let txt = t.text.trim();
+    !txt.is_empty() && !txt.starts_with("[PROXY:")
+        && t.anchor.iter().all(|v| v.is_finite())
+        && t.rotation_rad.is_finite() && t.height.is_finite() && t.height > 0.0
 }
 
 /// Extract geometry, texts, and bounds from `ACAD_PROXY_ENTITY` / `Extended` / `Unknown`
@@ -1289,6 +1283,15 @@ pub fn extract_proxy_fallback_with_ctx(
     e: &EntityType,
     ctx: &DocDecodeCtx,
 ) -> Option<ProxyFallback> {
+    extract_proxy_fallback_with_origin(e, ctx).map(|(fallback, _)| fallback)
+}
+
+/// The flag denotes actual AcGi output (including DXF 310), not coordinate
+/// reconstruction from ordinary DXF groups, decoder output, or a placeholder.
+pub fn extract_proxy_fallback_with_origin(
+    e: &EntityType,
+    ctx: &DocDecodeCtx,
+) -> Option<(ProxyFallback, bool)> {
     let class_name = match e {
         EntityType::Extended(ext) => match &ext.data {
             ExtendedEntityData::Proxy(p) if !p.dxf_subclass.trim().is_empty() => {
@@ -1333,6 +1336,7 @@ pub fn extract_proxy_fallback_with_ctx(
         }
     }
 
+    let mut embedded = !polylines.is_empty() || !texts.is_empty();
     // 2. Fallback to structured ExtendedEntityData fields or raw DXF group codes.
     match e {
         EntityType::Extended(ext) => match &ext.data {
@@ -1398,7 +1402,7 @@ pub fn extract_proxy_fallback_with_ctx(
             }
             ExtendedEntityData::Proxy(proxy) => {
                 if polylines.is_empty() && texts.is_empty() && !proxy.dxf_data.is_empty() {
-                    extract_from_dxf_codes(&proxy.dxf_data, ctx, &mut polylines, &mut texts, &mut bounds);
+                    embedded = extract_from_dxf_codes(&proxy.dxf_data, ctx, &mut polylines, &mut texts, &mut bounds);
                 }
             }
             _ => {}
@@ -1406,13 +1410,24 @@ pub fn extract_proxy_fallback_with_ctx(
         EntityType::Unknown(u) => {
             if polylines.is_empty() && texts.is_empty() {
                 if let Some(codes) = u.raw_dxf_codes.as_deref() {
-                    extract_from_dxf_codes(codes, ctx, &mut polylines, &mut texts, &mut bounds);
+                    embedded = extract_from_dxf_codes(codes, ctx, &mut polylines, &mut texts, &mut bounds);
                 }
             }
         }
         _ => {}
     }
 
+    let fallback = finish_proxy_fallback(e, class_name, polylines, texts, bounds);
+    Some((fallback, embedded))
+}
+
+fn finish_proxy_fallback(
+    e: &EntityType,
+    class_name: String,
+    mut polylines: Vec<Vec<(f64, f64)>>,
+    mut texts: Vec<(f64, f64, f64, String)>,
+    mut bounds: Option<((f64, f64), (f64, f64))>,
+) -> ProxyFallback {
     // Recompute/expand bounds from extracted geometry when present.
     for poly in &polylines {
         for &(x, y) in poly {
@@ -1460,24 +1475,24 @@ pub fn extract_proxy_fallback_with_ctx(
             };
             texts.push((cx, cy, h, label.clone()));
         }
-        return Some(ProxyFallback {
+        return ProxyFallback {
             class_name,
             polylines,
             texts,
             bounds,
             is_placeholder: true,
             placeholder_label: Some(label),
-        });
+        };
     }
 
-    Some(ProxyFallback {
+    ProxyFallback {
         class_name,
         polylines,
         texts,
         bounds,
         is_placeholder: false,
         placeholder_label: None,
-    })
+    }
 }
 
 fn extend_bounds_point(bounds: &mut Option<((f64, f64), (f64, f64))>, x: f64, y: f64) {
@@ -1503,7 +1518,7 @@ fn extract_from_dxf_codes(
     polylines: &mut Vec<Vec<(f64, f64)>>,
     texts: &mut Vec<(f64, f64, f64, String)>,
     bounds: &mut Option<((f64, f64), (f64, f64))>,
-) {
+) -> bool {
     // Check for inline hex proxy graphics (group 310) if not already decoded into ProxyPayload.
     let mut hex_bytes = Some(Vec::new());
     let mut primary_pts: Vec<(f64, f64)> = Vec::new();
@@ -1565,7 +1580,7 @@ fn extract_from_dxf_codes(
     if let Some(hex_bytes) = hex_bytes.filter(|b| !b.is_empty()) {
         parse_acgi_proxy_stream_with_ctx(&hex_bytes, ctx, polylines, texts, bounds);
         if !polylines.is_empty() || !texts.is_empty() {
-            return;
+            return true;
         }
     }
 
@@ -1585,6 +1600,7 @@ fn extract_from_dxf_codes(
     } else if primary_pts.len() == 1 && !secondary_pts.is_empty() {
         polylines.push(vec![primary_pts[0], secondary_pts[0]]);
     }
+    false
 }
 
 // ----------------------------------------------------------------------------

@@ -11,7 +11,7 @@ use crate::{
     build_layer_states, detect_ucs_deg, entity_is_visible, inspect_impl,
     resolve_active_layout, InspectOutput,
 };
-use acadrust::entities::ExtendedEntityData;
+use crate::proxy_coverage::ProxyCoverage;
 use acadrust::objects::ObjectType;
 use acadrust::{
     CadDocument, Color, EntityType, Layer, Line, LwPolyline, Text, Vector2, Vector3,
@@ -57,6 +57,10 @@ pub struct DrawingHealthReport {
     pub visible_entities: usize,
     pub text_count: usize,
     pub table_count: usize,
+    #[serde(skip_serializing_if = "ProxyCoverage::is_empty")]
+    pub proxy_coverage: ProxyCoverage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub oda_fallback_reason: Option<String>,
     pub needs_oda_fallback: bool,
     pub findings: Vec<HealthFinding>,
     pub summary: String,
@@ -75,11 +79,15 @@ pub struct DrawingHealthReport {
 }
 
 /// Report fields / finding codes a filtered health report still counts over the whole layout.
-const FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE: [&str; 4] = [
+const FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE: [&str; 8] = [
     "table_count",
     "MISSING_XREFS",
     "MISSING_EXTERNAL_IMAGES",
     "UNEXPLODED_PROXY_WITHOUT_GRAPHICS",
+    "PROXY_RECOVERED_WITHOUT_EMBEDDED_GRAPHICS",
+    "proxy_coverage",
+    "needs_oda_fallback",
+    "oda_fallback_reason",
 ];
 
 struct HealthInputs<'a> {
@@ -100,7 +108,34 @@ struct HealthInputs<'a> {
     layer_zero_count: usize,
     missing_shx_fonts: Vec<String>,
     zero_length_count: usize,
-    unexploded_proxy_count: usize,
+    proxy_coverage: ProxyCoverage,
+}
+
+fn append_proxy_findings(coverage: ProxyCoverage, findings: &mut Vec<HealthFinding>) {
+    let recovered = coverage.native_without_embedded + coverage.dxf_without_embedded;
+    if recovered > 0 {
+        findings.push(HealthFinding {
+            code: "PROXY_RECOVERED_WITHOUT_EMBEDDED_GRAPHICS".to_string(),
+            severity: "info".to_string(),
+            count: recovered,
+            message: format!("{recovered} custom entity(s) are drawable without usable embedded graphics (native: {}, DXF: {}, heuristic native: {}).",
+                coverage.native_without_embedded, coverage.dxf_without_embedded, coverage.heuristic_native),
+            recommendation: "Verify fidelity before takeoff. Save proxy graphics in the authoring application for viewers without an enabler.".to_string(),
+        });
+    }
+
+    if coverage.unresolved > 0 {
+        findings.push(HealthFinding {
+            code: "UNEXPLODED_PROXY_WITHOUT_GRAPHICS".to_string(),
+            severity: "warning".to_string(),
+            count: coverage.unresolved,
+            message: format!(
+                "{} proxy/custom entity(s) have neither usable fallback graphics nor drawable native geometry.",
+                coverage.unresolved
+            ),
+            recommendation: "Explode custom proxy objects in the authoring CAD application or enable proxy graphics saving.".to_string(),
+        });
+    }
 }
 
 fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
@@ -178,18 +213,7 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
             });
         }
 
-        if inputs.unexploded_proxy_count > 0 {
-            findings.push(HealthFinding {
-                code: "UNEXPLODED_PROXY_WITHOUT_GRAPHICS".to_string(),
-                severity: "warning".to_string(),
-                count: inputs.unexploded_proxy_count,
-                message: format!(
-                    "{} proxy/custom entity(s) lack embedded fallback graphics.",
-                    inputs.unexploded_proxy_count
-                ),
-                recommendation: "Explode custom proxy objects in the authoring CAD application or enable proxy graphics saving.".to_string(),
-            });
-        }
+        append_proxy_findings(inputs.proxy_coverage, &mut findings);
 
         if !inputs.missing_shx_fonts.is_empty() {
             let sample = inputs
@@ -321,6 +345,8 @@ fn evaluate_health_inputs(inputs: &HealthInputs<'_>) -> DrawingHealthReport {
         visible_entities: inputs.visible_entities,
         text_count: inputs.text_count,
         table_count: inputs.table_count,
+        proxy_coverage: inputs.proxy_coverage,
+        oda_fallback_reason: inputs.oda_fallback_reason.map(str::to_owned),
         needs_oda_fallback: inputs.needs_oda_fallback,
         findings,
         summary,
@@ -369,7 +395,6 @@ struct DocHygieneCounts {
     missing_image_count: usize,
     zero_length_count: usize,
     filtered_zero_length_count: usize,
-    unexploded_proxy_count: usize,
     missing_shx_fonts: Vec<String>,
 }
 
@@ -401,19 +426,15 @@ fn is_zero_length_entity(e: &EntityType) -> bool {
 fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
     let doc = &opts.cached.doc;
     let layer_states = opts.cached.layer_states();
-    let (ents, is_paper_space): (Vec<&EntityType>, bool) =
-        match resolve_active_layout(doc, opts.layout_arg, layer_states) {
-            Ok((name, _h, list, _summaries)) => {
-                (list, !name.eq_ignore_ascii_case("Model"))
-            }
-            Err(_) => (doc.entities().collect(), false),
-        };
+    let ents = match resolve_active_layout(doc, opts.layout_arg, layer_states) {
+        Ok((_, _, list, _)) => list,
+        Err(_) => doc.entities().collect(),
+    };
 
     let decode_ctx = &opts.cached.decode_ctx;
     let mut missing_image_count = 0usize;
     let mut zero_length_count = 0usize;
     let mut filtered_zero_length_count = 0usize;
-    let mut unexploded_proxy_count = 0usize;
 
     for e in ents {
         if !entity_is_visible(e, layer_states) {
@@ -463,40 +484,6 @@ fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
                     }
                 }
             }
-            EntityType::Unknown(_) => {
-                let has_gfx = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
-                    .map(|pf| {
-                        !pf.is_placeholder && (!pf.polylines.is_empty() || !pf.texts.is_empty())
-                    })
-                    .unwrap_or(false)
-                    || crate::fidelity_ext::decoded_custom_has_renderable_graphics(
-                        e,
-                        doc.header.dim_scale,
-                        is_paper_space,
-                    );
-                if !has_gfx {
-                    unexploded_proxy_count += 1;
-                }
-            }
-            EntityType::Extended(ext) => {
-                if matches!(ext.data, ExtendedEntityData::Proxy(_)) {
-                    let has_gfx =
-                        crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, decode_ctx)
-                            .map(|pf| {
-                                !pf.is_placeholder
-                                    && (!pf.polylines.is_empty() || !pf.texts.is_empty())
-                            })
-                            .unwrap_or(false)
-                            || crate::fidelity_ext::decoded_custom_has_renderable_graphics(
-                                e,
-                                doc.header.dim_scale,
-                                is_paper_space,
-                            );
-                    if !has_gfx {
-                        unexploded_proxy_count += 1;
-                    }
-                }
-            }
             _ => {}
         }
     }
@@ -512,7 +499,6 @@ fn collect_doc_hygiene_counts(opts: &DocHygieneOpts<'_>) -> DocHygieneCounts {
         missing_image_count,
         zero_length_count,
         filtered_zero_length_count,
-        unexploded_proxy_count,
         missing_shx_fonts,
     }
 }
@@ -576,7 +562,7 @@ fn evaluate_health_from_inspect(
         layer_zero_count,
         missing_shx_fonts: hygiene.missing_shx_fonts.clone(),
         zero_length_count: hygiene.zero_length_count,
-        unexploded_proxy_count: hygiene.unexploded_proxy_count,
+        proxy_coverage: inspect.proxy_coverage,
     };
     let mut report = evaluate_health_inputs(&inputs);
     if let Some(a) = audit {
@@ -971,7 +957,7 @@ pub(crate) fn health_for_scope_with_precomputed(
         layer_zero_count: layer_zero_filtered,
         missing_shx_fonts: hygiene.missing_shx_fonts.clone(),
         zero_length_count: zero_len_filtered,
-        unexploded_proxy_count: hygiene.unexploded_proxy_count,
+        proxy_coverage: inspect.proxy_coverage,
     };
     let mut report = evaluate_health_inputs(&inputs);
     report.unfiltered_scope = FILTERED_HEALTH_WHOLE_LAYOUT_SCOPE.to_vec();
@@ -2074,7 +2060,7 @@ mod tests {
             layer_zero_count: 190,
             missing_shx_fonts: vec!["romans.shx".to_string()],
             zero_length_count: 2,
-            unexploded_proxy_count: 3,
+            proxy_coverage: ProxyCoverage { total: 3, unresolved: 3, ..Default::default() },
         };
         let rep = evaluate_health_inputs(&worst);
         assert_eq!(rep.status, "critical");
@@ -2106,7 +2092,7 @@ mod tests {
             layer_zero_count: 40,             // ignored because visible_entities < 50
             missing_shx_fonts: Vec::new(),
             zero_length_count: 0,
-            unexploded_proxy_count: 0,
+            proxy_coverage: ProxyCoverage::default(),
         };
         let rep = evaluate_health_inputs(&partial);
         assert_eq!(rep.status, "critical");

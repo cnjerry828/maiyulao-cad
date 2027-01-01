@@ -874,7 +874,7 @@ fn count_overflow_custom_entity(
 }
 
 struct EnablerReportContext {
-    sources: Vec<&'static str>,
+    sources: Vec<(&'static str, bool)>,
     map3d_sidecars: Vec<Option<Value>>,
     overflow: OverflowEnablerCounts,
     max_samples: usize,
@@ -892,13 +892,12 @@ fn build_enablers_report(
     let mut unmatched_total: usize = 0;
     let mut unmatched_by_class: BTreeMap<String, usize> = BTreeMap::new();
     let mut unmatched_samples: Vec<UnmatchedCustomEntitySample> = Vec::new();
-    for ((item, src), sidecar_od) in decoded
+    for ((item, (src, has_proxy_graphics)), sidecar_od) in decoded
         .into_iter()
-        .zip(ctx.sources.into_iter())
-        .zip(ctx.map3d_sidecars.into_iter())
+        .zip(ctx.sources)
+        .zip(ctx.map3d_sidecars)
     {
         let usable_primitives = item.output.primitives.len();
-        let has_proxy_graphics = usable_primitives > 0;
         let cls_key = normalize_class_key(&item.dxf_name, &item.cpp_class_name);
         if let Some(eid) = item.enabler_id {
             *by_enabler.entry(eid.clone()).or_insert(0) += 1;
@@ -1012,7 +1011,7 @@ pub fn decode_document_custom_entities_with_registry(
         od_tables.iter().map(|(h, t)| (*h, t)).collect();
 
     let mut raw_views: Vec<CustomEntityRawView> = Vec::new();
-    let mut sources: Vec<&'static str> = Vec::new();
+    let mut sources = Vec::new();
     let mut map3d_sidecars: Vec<Option<Value>> = Vec::new();
     let mut overflow = OverflowEnablerCounts::default();
     let mut truncated = false;
@@ -1074,6 +1073,8 @@ pub fn decode_document_custom_entities_with_registry(
             .as_deref()
             .map(|b| extract_proxy_primitives_from_acgi(b, &layer, 256))
             .unwrap_or_default();
+        // Native profiles or enabler output are not embedded proxy graphics.
+        let has_common_graphics = !common_proxy_prims.is_empty();
 
         match ent {
             EntityType::Extended(ex) => match &ex.data {
@@ -1216,7 +1217,7 @@ pub fn decode_document_custom_entities_with_registry(
                         raw_bytes: Vec::new(),
                         ..Default::default()
                     });
-                    sources.push("extended_arch");
+                    sources.push(("extended_arch", has_common_graphics));
                     map3d_sidecars.push(attached_od);
                 }
                 ExtendedEntityData::Proxy(p) => {
@@ -1225,6 +1226,7 @@ pub fn decode_document_custom_entities_with_registry(
                     if prims.is_empty() {
                         prims = common_proxy_prims;
                     }
+                    let has_proxy = !prims.is_empty();
                     let dxf_name = if !p.dxf_subclass.trim().is_empty() {
                         p.dxf_subclass.trim().to_string()
                     } else {
@@ -1244,7 +1246,7 @@ pub fn decode_document_custom_entities_with_registry(
                         entity_mode: ent.common().entity_mode,
                         ..Default::default()
                     });
-                    sources.push("extended_proxy");
+                    sources.push(("extended_proxy", has_proxy));
                     map3d_sidecars.push(attached_od);
                 }
                 ExtendedEntityData::RegisteredClass(r) => {
@@ -1268,7 +1270,7 @@ pub fn decode_document_custom_entities_with_registry(
                             raw_bytes: Vec::new(),
                             ..Default::default()
                         });
-                        sources.push("extended_registered_class");
+                        sources.push(("extended_registered_class", has_common_graphics));
                         map3d_sidecars.push(attached_od);
                     }
                 }
@@ -1284,7 +1286,7 @@ pub fn decode_document_custom_entities_with_registry(
                             raw_bytes: Vec::new(),
                             ..Default::default()
                         });
-                        sources.push("object_data_attachment");
+                        sources.push(("object_data_attachment", has_common_graphics));
                         map3d_sidecars.push(None);
                     }
                 }
@@ -1304,7 +1306,7 @@ pub fn decode_document_custom_entities_with_registry(
                     dwg_source_version: u.dwg_source_version.map(|v| v.as_str().to_string()),
                     dwg_handle_bits: u.dwg_handle_bits,
                 });
-                sources.push("unknown_entity");
+                sources.push(("unknown_entity", has_common_graphics));
                 map3d_sidecars.push(attached_od);
             }
             _ => {
@@ -1319,7 +1321,7 @@ pub fn decode_document_custom_entities_with_registry(
                         raw_bytes: Vec::new(),
                         ..Default::default()
                     });
-                    sources.push("object_data_attachment");
+                    sources.push(("object_data_attachment", has_common_graphics));
                     map3d_sidecars.push(None);
                 }
             }

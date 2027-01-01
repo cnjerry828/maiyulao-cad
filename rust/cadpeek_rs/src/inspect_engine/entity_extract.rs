@@ -378,23 +378,15 @@ pub(crate) fn extract_tolerance_text(
 
 fn emit_decoded_tarch_texts(
     ctx: &DocViewContext<'_>,
-    dec: &crate::protocol::DecodedCustomEntity,
+    (class, renderable): (&str, crate::protocol::DecodedCustomRenderable),
     meta: &EntityStyleMeta,
     placement: &EntityPlacement<'_>,
     target: &mut TextExtractTarget<'_>,
 ) -> bool {
-    // `DocViewContext`/`EntityPlacement` do not carry the active space flag yet; use
-    // Model-space scaling until callers plumb `is_paper` through `walk_bridge`.
-    let renderable = dec.renderable(ctx.doc.header.dim_scale, false);
     let mut emitted = false;
     for span in renderable.texts {
         let txt = span.text.trim();
-        if txt.is_empty()
-            || ctx.proxy_banners.is_proxy_banner(txt, &dec.dxf_class)
-            || !span.anchor[0].is_finite()
-            || !span.anchor[1].is_finite()
-            || !span.height.is_finite()
-            || span.height <= 0.0
+        if !crate::fidelity_ext::valid_custom_text(&span) || ctx.proxy_banners.is_proxy_banner(txt, class)
         {
             continue;
         }
@@ -424,7 +416,7 @@ fn emit_decoded_tarch_texts(
             cx: norm_coord(rcx),
             cy: norm_coord(rcy),
             text: txt.to_string(),
-            etype: dec.dxf_class.clone(),
+            etype: class.to_string(),
             layer: meta.layer.clone(),
             aci: meta.aci,
             rgb: meta.rgb,
@@ -452,15 +444,16 @@ pub(crate) fn extract_block_proxy_or_tarch(
         .as_ref()
         .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
         .unwrap_or_default();
+    let mut recovered = false;
     if annotations.texts.is_empty() {
         if let Some(dec) = decoded_tarch.as_ref() {
-            if emit_decoded_tarch_texts(ctx, dec, meta, placement, target) {
-                return;
-            }
+            let renderable = dec.renderable(ctx.doc.header.dim_scale, false);
+            recovered = renderable.strokes.iter().any(crate::fidelity_ext::valid_custom_stroke);
+            recovered |= emit_decoded_tarch_texts(ctx, (&dec.dxf_class, renderable), meta, placement, target);
         }
     }
     for _ in 0..annotations.banners_filtered {
-        target.proxy_banners_filtered.record(decoded_tarch.is_some());
+        target.proxy_banners_filtered.record(recovered);
     }
     let Some(pf) = pf else {
         return;
@@ -555,6 +548,18 @@ pub(crate) fn record_positioned_warning(
     }
 }
 
+fn fallback_drawable(
+    pf: &crate::fidelity_ext::ProxyFallback,
+    annotations: &crate::fidelity_ext::ProxyAnnotations,
+) -> bool {
+    // Some fallback streams contain only an enabler banner and its frame.
+    !pf.is_placeholder && (!annotations.texts.is_empty()
+        || (annotations.banners_filtered == 0 && pf.polylines.iter().any(|line| {
+            line.iter().all(|(x, y)| x.is_finite() && y.is_finite())
+                && line.windows(2).any(|pair| pair[0] != pair[1])
+        })))
+}
+
 pub(crate) fn extract_top_proxy_or_tarch(
     ctx: &DocViewContext<'_>,
     e: &EntityType,
@@ -563,23 +568,21 @@ pub(crate) fn extract_top_proxy_or_tarch(
     h_hex_str: &str,
     accum: &mut ExtractionAccum,
 ) {
-    let is_unknown = matches!(e, EntityType::Unknown(_));
-    let is_opaque_proxy = is_unknown
-        || matches!(
-            e,
-            EntityType::Extended(ext)
-                if matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_))
-        );
-    let decoded_tarch =
-        crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale);
-    let pf = crate::fidelity_ext::extract_proxy_fallback_with_ctx(e, &ctx.decode_ctx);
-    // Render and scene IR admit proxy texts by this same rule.
-    let annotations = pf
-        .as_ref()
-        .map(|p| p.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners))
-        .unwrap_or_default();
-    if annotations.texts.is_empty() {
-        if let Some(dec) = decoded_tarch.as_ref() {
+    use crate::proxy_coverage::Recovery;
+    let Some((pf, embedded)) = crate::fidelity_ext::extract_proxy_fallback_with_origin(e, &ctx.decode_ctx) else {
+        return;
+    };
+    let annotations = pf.annotations(&placement.mat, &ctx.decode_ctx, &ctx.proxy_banners);
+    let fallback = fallback_drawable(&pf, &annotations);
+    let mut recovery = if !fallback {
+        Recovery::Missing
+    } else if embedded {
+        Recovery::Embedded
+    } else {
+        Recovery::Dxf
+    };
+    if annotations.texts.is_empty() || !fallback {
+        if let Some(dec) = crate::protocol::decode_single_custom_dxf_entity_scaled(e, ctx.doc.header.dim_scale) {
             let mut target = TextExtractTarget {
                 texts: &mut accum.texts,
                 proxy_banners_filtered: &mut accum.proxy_banners_filtered,
@@ -595,82 +598,46 @@ pub(crate) fn extract_top_proxy_or_tarch(
                 })
             };
             let eff_meta = top_meta.as_ref().unwrap_or(meta);
-            if emit_decoded_tarch_texts(ctx, dec, eff_meta, placement, &mut target) {
-                if is_opaque_proxy {
-                    accum.tarch_decoded_count += 1;
-                }
-                if is_unknown {
-                    accum.unknown_decoded_count += 1;
-                }
-                return;
+            let renderable = dec.renderable(ctx.doc.header.dim_scale, ctx.is_paper);
+            let has_stroke = renderable.strokes.iter().any(crate::fidelity_ext::valid_custom_stroke);
+            let emitted = emit_decoded_tarch_texts(ctx, (&dec.dxf_class, renderable), eff_meta, placement, &mut target);
+            if !fallback && (emitted || has_stroke) {
+                recovery = Recovery::Native { heuristic: dec.experimental_heuristic };
             }
         }
     }
-
-    if let Some(pf) = pf {
-        if !pf.is_placeholder && (!pf.texts.is_empty() || !pf.polylines.is_empty()) {
-            if is_opaque_proxy {
-                accum.proxy_fallback_extracted_count += 1;
-                if decoded_tarch.is_some() {
-                    accum.tarch_decoded_count += 1;
-                }
-            }
-            if is_unknown {
-                accum.unknown_decoded_count += 1;
-            }
-            for _ in 0..annotations.banners_filtered {
-                accum.proxy_banners_filtered.record(decoded_tarch.is_some());
-            }
-            let p_etype = proxy_text_etype(&pf.class_name);
-            for ann in annotations.texts {
-                let [wx, wy] = ann.anchor_world;
-                let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
-                accum.texts.push(TextItem {
-                    x: norm_coord(rx),
-                    y: norm_coord(ry),
-                    cx: norm_coord(rx),
-                    cy: norm_coord(ry),
-                    text: ann.text,
-                    etype: p_etype.to_string(),
-                    layer: meta.layer.clone(),
-                    aci: meta.aci,
-                    rgb: meta.rgb,
-                    height: norm_coord(ann.height_world),
-                    handle: Some(h_hex_str.to_string()),
-                    visual_bbox: None,
-                });
-            }
-        } else if is_opaque_proxy && decoded_tarch.is_some() {
-            accum.tarch_decoded_count += 1;
-            if is_unknown {
-                accum.unknown_decoded_count += 1;
-            }
-        } else if is_opaque_proxy {
-            accum.unextracted_proxy_count += 1;
-            let samples = accum
-                .warning_samples
-                .entry("ACAD_PROXY_UNEXTRACTED".to_string())
-                .or_default();
+    for _ in 0..annotations.banners_filtered {
+        accum.proxy_banners_filtered.record(matches!(recovery, Recovery::Native { .. }));
+    }
+    let opaque = matches!(e, EntityType::Unknown(_))
+        || matches!(e, EntityType::Extended(ext) if matches!(ext.data, acadrust::entities::ExtendedEntityData::Proxy(_)));
+    if opaque {
+        let proprietary = crate::doc_loader::is_proprietary_class_name_via_hook(&pf.class_name);
+        accum.proxy_coverage.record(recovery, proprietary, matches!(e, EntityType::Unknown(_)));
+        if recovery == Recovery::Missing {
+            let samples = accum.warning_samples.entry("ACAD_PROXY_UNEXTRACTED".to_string()).or_default();
             if samples.len() < 5 {
-                samples.push(format!(
-                    "{} (layer={}, handle={})",
-                    pf.class_name, meta.layer, h_hex_str
-                ));
+                samples.push(format!("{} (layer={}, handle={})", pf.class_name, meta.layer, h_hex_str));
             }
         }
-    } else if is_opaque_proxy && decoded_tarch.is_some() {
-        accum.tarch_decoded_count += 1;
-        if is_unknown {
-            accum.unknown_decoded_count += 1;
-        }
-    } else if is_opaque_proxy {
-        accum.unextracted_proxy_count += 1;
-        let samples = accum
-            .warning_samples
-            .entry("ACAD_PROXY_UNEXTRACTED".to_string())
-            .or_default();
-        if samples.len() < 5 {
-            samples.push(format!("layer={}, handle={}", meta.layer, h_hex_str));
-        }
+    }
+    let p_etype = proxy_text_etype(&pf.class_name);
+    for ann in annotations.texts {
+        let [wx, wy] = ann.anchor_world;
+        let (rx, ry) = placement.rotation.rotate_xy(wx, wy);
+        accum.texts.push(TextItem {
+            x: norm_coord(rx),
+            y: norm_coord(ry),
+            cx: norm_coord(rx),
+            cy: norm_coord(ry),
+            text: ann.text,
+            etype: p_etype.to_string(),
+            layer: meta.layer.clone(),
+            aci: meta.aci,
+            rgb: meta.rgb,
+            height: norm_coord(ann.height_world),
+            handle: Some(h_hex_str.to_string()),
+            visual_bbox: None,
+        });
     }
 }

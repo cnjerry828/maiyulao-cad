@@ -630,6 +630,7 @@ fn inspect_with_rows_inner(
     } else {
         0.0
     };
+    ctx.is_paper = !raw_layout.eq_ignore_ascii_case("Model");
     ctx.set_rotation(Rotation2D::from_ucs_deg(ucs_deg));
 
     let mut accum = ExtractionAccum::with_capacity(ents.len(), opts.retain_rows);
@@ -804,6 +805,7 @@ fn inspect_with_rows_inner(
         title_block: sem.title_block,
         xrefs,
         has_3d: accum.has_3d,
+        proxy_coverage: accum.proxy_coverage,
         needs_oda_fallback: diag.needs_oda_fallback,
         oda_fallback_reason: diag.oda_fallback_reason,
         degraded: diag.degraded,

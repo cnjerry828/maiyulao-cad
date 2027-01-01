@@ -136,30 +136,6 @@ pub(crate) fn build_other_layout_hints(
     (rich_other_layouts, other_layouts)
 }
 
-/// Counts of custom/proxy entities actually resolved during active layout extraction.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct DecodedCustomCounts {
-    pub unknown_decoded: usize,
-    pub tarch_decoded: usize,
-    pub proxy_fallback_extracted: usize,
-    pub unextracted_proxy: usize,
-}
-
-/// Discount already-decoded Tianzheng/proxy/unknown entities from raw `probe` flags
-/// before emitting `needs_oda_fallback` and `degraded_reasons`, while leaving raw
-/// `probe.tianzheng_suspected` / `probe.unknown_entities` untouched.
-pub(crate) fn unresolved_custom_flags(
-    tianzheng_suspected: bool,
-    probe_unknown_entities: usize,
-    counts: DecodedCustomCounts,
-) -> (bool, usize) {
-    let unresolved_unknown = probe_unknown_entities.saturating_sub(counts.unknown_decoded);
-    let has_decoded_custom = counts.tarch_decoded > 0 || counts.proxy_fallback_extracted > 0;
-    let unresolved_tianzheng = tianzheng_suspected
-        && (unresolved_unknown > 0 || counts.unextracted_proxy > 0 || !has_decoded_custom);
-    (unresolved_tianzheng, unresolved_unknown)
-}
-
 /// Custom objects that this layout shows without their real geometry.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct UnresolvedCounts {
@@ -176,7 +152,7 @@ impl UnresolvedCounts {
         Self {
             unrendered_ole,
             unknown_entities,
-            unextracted_proxy: accum.unextracted_proxy_count,
+            unextracted_proxy: accum.proxy_coverage.unresolved,
             proxy_banners: accum.proxy_banners_filtered.undecoded,
         }
     }
@@ -283,30 +259,22 @@ pub(crate) fn collect_inspect_diagnostics(
     let stitched_tables =
         advanced_tables::stitch_split_tables_rs(input.grid_tables, &accum.native_tables);
 
-    if accum.proxy_fallback_extracted_count > 0 {
+    if accum.proxy_coverage.embedded > 0 {
         accum.warning_counts.insert(
             "ACAD_PROXY_FALLBACK".to_string(),
-            accum.proxy_fallback_extracted_count,
+            accum.proxy_coverage.embedded,
         );
     }
-    if accum.unextracted_proxy_count > 0 {
+    if accum.proxy_coverage.unresolved > 0 {
         accum.warning_counts.insert(
             "ACAD_PROXY_UNEXTRACTED".to_string(),
-            accum.unextracted_proxy_count,
+            accum.proxy_coverage.unresolved,
         );
     }
 
     let unrendered_ole = input.ole_tables.iter().filter(|o| !o.extracted).count();
-    let (unresolved_tianzheng, unresolved_unknown) = unresolved_custom_flags(
-        input.probe.tianzheng_suspected,
-        input.probe.unknown_entities,
-        DecodedCustomCounts {
-            unknown_decoded: accum.unknown_decoded_count,
-            tarch_decoded: accum.tarch_decoded_count,
-            proxy_fallback_extracted: accum.proxy_fallback_extracted_count,
-            unextracted_proxy: accum.unextracted_proxy_count,
-        },
-    );
+    let unresolved_tianzheng = accum.proxy_coverage.marker_only(input.probe);
+    let unresolved_unknown = accum.proxy_coverage.unresolved_unknown;
     let (needs_oda_fallback, oda_fallback_reason) = resolve_oda_fallback(
         &solid_3d,
         unresolved_tianzheng,
@@ -449,10 +417,10 @@ pub(crate) fn collect_inspect_diagnostics(
     if unresolved_unknown > 0 {
         degraded_reasons.push(format!("unknown_entities({unresolved_unknown})"));
     }
-    if accum.unextracted_proxy_count > 0 {
+    if accum.proxy_coverage.unresolved > 0 {
         degraded_reasons.push(format!(
             "unextracted_proxy_entities({})",
-            accum.unextracted_proxy_count
+            accum.proxy_coverage.unresolved
         ));
     }
     if accum.proxy_banners_filtered.total > 0 {
@@ -556,42 +524,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fully_decoded_tarch_clears_oda_fallback_and_degraded_flags() {
-        let (tz, unk) = unresolved_custom_flags(
-            true,
-            500,
-            DecodedCustomCounts {
-                unknown_decoded: 500,
-                tarch_decoded: 500,
-                proxy_fallback_extracted: 0,
-                unextracted_proxy: 0,
-            },
-        );
-        assert_eq!((tz, unk), (false, 0));
-    }
-
-    #[test]
-    fn partial_or_undecoded_tarch_keeps_exact_residual_counts() {
-        let (tz, unk) = unresolved_custom_flags(
-            true,
-            500,
-            DecodedCustomCounts {
-                unknown_decoded: 480,
-                tarch_decoded: 480,
-                proxy_fallback_extracted: 0,
-                unextracted_proxy: 0,
-            },
-        );
-        assert_eq!((tz, unk), (true, 20));
-
-        // Header marker with zero decoded custom entities stays fail-safe.
-        let (tz_hdr, unk_hdr) = unresolved_custom_flags(true, 0, DecodedCustomCounts::default());
-        assert_eq!((tz_hdr, unk_hdr), (true, 0));
-
-        // Non-TArch drawing with zero unknowns stays clean.
-        assert_eq!(
-            unresolved_custom_flags(false, 0, DecodedCustomCounts::default()),
-            (false, 0)
-        );
+    fn active_layout_coverage_does_not_subtract_disjoint_probe_counts() {
+        use crate::proxy_coverage::{ProxyCoverage, Recovery};
+        let mut probe = ProbeInfo { tianzheng_suspected: true, ..Default::default() };
+        let mut coverage = ProxyCoverage::default();
+        assert!(coverage.marker_only(&probe));
+        coverage.record(Recovery::Embedded, false, true);
+        assert!(coverage.marker_only(&probe));
+        probe.tianzheng_custom_entities = 500;
+        assert!(!coverage.marker_only(&probe)); // proprietary objects on another sheet
+        for _ in 0..500 {
+            coverage.record(Recovery::Native { heuristic: false }, true, true);
+        }
+        assert_eq!(coverage.unresolved, 0);
+        assert!(!coverage.marker_only(&probe));
+        coverage.record(Recovery::Missing, true, true);
+        coverage.record(Recovery::Missing, false, true);
+        coverage.record(Recovery::Missing, false, false);
+        assert_eq!(coverage.unresolved, 3);
+        assert_eq!(coverage.unresolved_unknown, 1);
+        assert_eq!(coverage.total, 504);
     }
 }

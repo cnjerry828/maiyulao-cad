@@ -119,6 +119,7 @@ pub(crate) struct DocViewContext<'a> {
     pub xclip_index: crate::scene_ir::XClipIndex,
     pub sort_index: crate::rich_ir::SortOrderIndex<'a>,
     pub anno_active_scale_name: String,
+    pub is_paper: bool,
     pub proxy_banners: crate::cad_protocol::ProxyBannerRegistry,
     pub tb_aliases: Option<Arc<crate::cad_protocol::TitleBlockAliasMap>>,
     pub rotation: Rotation2D,
@@ -147,6 +148,7 @@ impl<'a> DocViewContext<'a> {
             sort_index,
             anno_active_scale_name,
             proxy_banners,
+            is_paper: false,
             tb_aliases: None,
             rotation: Rotation2D::identity(),
         }
@@ -223,10 +225,7 @@ impl ProxyBanners {
 /// Mutable accumulator collected during the active layout entity pass.
 pub(crate) struct ExtractionAccum {
     pub visible_entities: usize,
-    pub tarch_decoded_count: usize,
-    pub unknown_decoded_count: usize,
-    pub proxy_fallback_extracted_count: usize,
-    pub unextracted_proxy_count: usize,
+    pub proxy_coverage: crate::proxy_coverage::ProxyCoverage,
     pub proxy_banners_filtered: ProxyBanners,
     pub unexploded_acis_count: usize,
     pub entity_types: BTreeMap<String, usize>,
@@ -253,10 +252,7 @@ impl ExtractionAccum {
     pub(crate) fn with_capacity(ent_count: usize, retain_rows: bool) -> Self {
         Self {
             visible_entities: 0,
-            tarch_decoded_count: 0,
-            unknown_decoded_count: 0,
-            proxy_fallback_extracted_count: 0,
-            unextracted_proxy_count: 0,
+            proxy_coverage: Default::default(),
             proxy_banners_filtered: ProxyBanners::default(),
             unexploded_acis_count: 0,
             entity_types: BTreeMap::new(),
